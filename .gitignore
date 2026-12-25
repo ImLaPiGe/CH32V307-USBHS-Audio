@@ -1,0 +1,17 @@
+# Build outputs
+**/obj/
+*.o
+*.d
+*.lst
+*.map
+*.elf
+*.hex
+*.bin
+
+# MounRiver / Eclipse local workspace metadata
+.mrs/
+.settings/
+
+# OS / editor
+.DS_Store
+Thumbs.db
