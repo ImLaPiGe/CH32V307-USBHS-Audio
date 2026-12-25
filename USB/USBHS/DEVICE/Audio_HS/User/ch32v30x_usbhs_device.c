@@ -25,13 +25,13 @@ volatile UINT8  USBHS_Int_Flag  = 0x00;                                         
 /* 无接收数据时回传的静音数据 */
 __attribute__ ((aligned(4))) static UINT8 EP3_Tx_Zero[ EP3_PACKET_SIZE ];
 
-/* 播放样点环形缓冲：每样点2通道各32bit(8字节)，共1024样点(8KB)
+/* 播放样点环形缓冲：每样点2通道各32bit(8字节)，共2048样点(16KB)
  * 写侧为USB OUT中断，读侧为I2S2 DMA中断；双方各持单调累计计数，无锁访问
- * 水位伺服吸收USB主机时钟与本机I2S时钟的ppm频差：水位偏高时平滑丢弃1样点，
- * 偏低时平滑插入1样点(3点线性过渡)，避免周期性溢出/欠载爆音 */
-#define TX_RING_SAMPLES   1024U
+ * 水位伺服吸收USB主机时钟与本机I2S时钟的ppm频差；2048样点比原1024样点
+ * 多一倍抗主机调度抖动余量(96K目标水位10.7ms，192K约5.3ms，384K约2.7ms) */
+#define TX_RING_SAMPLES   2048U
 #define TX_RING_MASK      (TX_RING_SAMPLES - 1U)
-#define TX_TARGET_SAMPLES (TX_RING_SAMPLES / 2U)   /* 目标水位：512样点(192K约2.67ms) */
+#define TX_TARGET_SAMPLES (TX_RING_SAMPLES / 2U)   /* 目标水位：1024样点 */
 #define TX_SLEW_TH        8192                     /* 水位伺服累加阈值 */
 #define TX_SLEW_WIN       256                      /* 每次±1样点滑移分摊到256个输出样点内完成 */
 #define TX_SLEW_CORR      (65536 / TX_SLEW_WIN)    /* 滑移期间每样点分数步进修正量 */
@@ -49,7 +49,7 @@ static UINT8  EP3_TxPlaying = 0;                /* 是否已预填到目标水�
 /* USB OUT接收缓冲(固定单缓冲，硬件DMA写入后由中断转入样点环)
  * 异步模式下主机包长可变(384K时可能到49样点=392字节)，故按512字节分配 */
 #define EP3_OUT_BUF_SIZE  512U
-static __attribute__ ((aligned(4))) UINT8 EP3_Out_Temp[ 2 ][ EP3_OUT_BUF_SIZE ];
+static __attribute__ ((aligned(4))) UINT8 EP3_Out_Temp[ EP3_OUT_BUF_SIZE ];
 static UINT8 EP3_Out_Cur = 0;
 
 /* 播放异步反馈端点(EP2 IN)的4字节反馈包(16.16 定点，每微帧样点数) */
@@ -91,19 +91,6 @@ volatile UINT16 Dbg_LastInFr = 0;       /* 上次IN事件的FRAME_NO */
 volatile UINT16 Dbg_LastOutFr = 0;      /* 上次OUT事件的FRAME_NO */
 volatile UINT8  Dbg_InFrValid = 0;
 volatile UINT8  Dbg_OutFrValid = 0;
-
-/* SETUP请求诊断记录(定位打开录音慢的问题)：避免加日志改写控制传输逻辑 */
-#define DBG_SETUP_LOG_NUM  16U
-volatile UINT32 Dbg_SetupCnt = 0;
-volatile UINT32 Dbg_SetupStallCnt = 0;
-volatile UINT32 Dbg_Ep0InEvt = 0;
-volatile UINT32 Dbg_Ep0OutEvt = 0;
-#define DBG_EP0_LOG_NUM  32U
-volatile UINT32 Dbg_Ep0EvtLog[ DBG_EP0_LOG_NUM * 2U ];   /* [0]=时间(FillCalls), [1]=INT_ST原值 */
-volatile UINT8  Dbg_Ep0EvtIdx = 0;
-volatile UINT32 Dbg_SetupLog[ DBG_SETUP_LOG_NUM * 3U ];
-volatile UINT32 Dbg_SetupTime[ DBG_SETUP_LOG_NUM ];   /* SETUP到达时的Dbg_FillCalls(约8kHz时基) */
-volatile UINT8  Dbg_SetupLogIdx = 0;
 
 static volatile UINT8 Audio_ItfAlt[ 2 ] = { 0, 0 };                      /* AS接口1(播放)/接口2(录音)当前备用设置 */
 
@@ -304,12 +291,12 @@ static void Audio_Play_ResetBuffers( void )
     EP3_Out_Cur   = 0;
     Dbg_InFrValid = 0;
     Dbg_OutFrValid = 0;
-    USBHSD->UEP3_RX_DMA = (UINT32)(UINT8 *)EP3_Out_Temp[ 0 ];
+    USBHSD->UEP3_RX_DMA = (UINT32)(UINT8 *)EP3_Out_Temp;
 }
 
 /******************************************************************************/
 /* USB设备描述符 */
-UINT8  MyDevDescr[ ] =
+const UINT8  MyDevDescr[ ] =
 {
     0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40,
     0x73, 0x1A, 0xE9, 0xE3,
@@ -324,7 +311,7 @@ UINT8  MyCfgDescr_LS[ ] =
 
 
 
-UINT8  MyCfgDescr_HS[ ] =
+const UINT8  MyCfgDescr_HS[ ] =
 {
 #if 1
 #if 1     //HS audio 配置描述符
@@ -686,7 +673,7 @@ UINT8  MyCfgDescr_HS[ ] =
 
 /* USB配置描述符(全速) */
 
-UINT8  MyCfgDescr_FS[ ] =
+const UINT8  MyCfgDescr_FS[ ] =
 {
 #if 1
 #if 1   //配置描述符概述 总字节数、接口数 9Byte
@@ -1075,7 +1062,7 @@ void USBHS_Device_Endp_Init ( void )
     USBHSD->UEP2_TX_DMA = (UINT32)(UINT8 *)EP2_Fb_Databuf;
     USBHSD->UEP3_TX_DMA = (UINT32)(UINT8 *)EP3_Tx_Zero;
 
-    USBHSD->UEP3_RX_DMA = (UINT32)(UINT8 *)EP3_Out_Temp[ 0 ];
+    USBHSD->UEP3_RX_DMA = (UINT32)(UINT8 *)EP3_Out_Temp;
 
 
     /* 端点控制寄存器配置 */
@@ -1267,17 +1254,8 @@ void USBHS_IRQHandler( void )
         if( end_num == 0 )
         {
             /* 端点0处理 */
-            {
-                UINT32 ei = (UINT32)Dbg_Ep0EvtIdx;
-                Dbg_Ep0EvtLog[ ei * 2U ]      = Dbg_FillCalls;
-                Dbg_Ep0EvtLog[ ei * 2U + 1U ] = int_st;
-                ei++;
-                if( ei >= DBG_EP0_LOG_NUM ) ei = 0;
-                Dbg_Ep0EvtIdx = (UINT8)ei;
-            }
             if( rx_token == PID_IN )
             {
-                Dbg_Ep0InEvt++;
                 /* 端点0上传成功中断 */
                 switch( USBHS_Dev_SetupReqCode )
                 {
@@ -1317,7 +1295,6 @@ void USBHS_IRQHandler( void )
             }
             else if( rx_token == PID_OUT )
             {
-                Dbg_Ep0OutEvt++;
                 /* 采样率 SET_CUR 的4字节OUT数据已接收，解析并切换当前采样率 */
                 if( Audio_FreqSetFlag )
                 {
@@ -1436,7 +1413,7 @@ void USBHS_IRQHandler( void )
                     use_len = EP3_OUT_BUF_SIZE;
                 }
                 EP3_Out_Cur = 0;
-                Audio_Play_Push( EP3_Out_Temp[ 0 ], use_len );
+                Audio_Play_Push( EP3_Out_Temp, use_len );
                 }
             }
         }
@@ -1470,20 +1447,6 @@ void USBHS_IRQHandler( void )
     else if( USBHS_Int_Flag & USBHS_SETUP_FLAG )
     {
      /* SETUP包处理 */
-     {
-         UINT32 li = (UINT32)Dbg_SetupLogIdx;
-         Dbg_SetupLog[ li * 3U + 0U ] = (UINT32)pMySetupReqPak->bRequestType
-                                      | ( (UINT32)pMySetupReqPak->bRequest << 8 )
-                                      | ( (UINT32)pMySetupReqPak->wValue << 16 );
-         Dbg_SetupLog[ li * 3U + 1U ] = (UINT32)pMySetupReqPak->wIndex
-                                      | ( (UINT32)pMySetupReqPak->wLength << 16 );
-         Dbg_SetupLog[ li * 3U + 2U ] = 0xFFFFFFFFU;
-         Dbg_SetupTime[ li ] = Dbg_FillCalls;
-         li++;
-         if( li >= DBG_SETUP_LOG_NUM ) li = 0;
-         Dbg_SetupLogIdx = (UINT8)li;
-         Dbg_SetupCnt++;
-     }
      USBHS_Dev_SetupReqLen = pMySetupReqPak->wLength;
      USBHS_Dev_SetupReqCode = pMySetupReqPak->bRequest;
      chtype = pMySetupReqPak->bRequestType;
@@ -2016,7 +1979,6 @@ void USBHS_IRQHandler( void )
      if( errflag == 0xFF )
      {
          /* IN - STALL / OUT - DATA - STALL */
-         Dbg_SetupStallCnt++;
          USBHS_Dev_SetupReqCode = 0xFF;
          USBHSD->UEP0_TX_LEN  = 0;
          USBHSD->UEP0_TX_CTRL = USBHS_EP_T_RES_STALL;
@@ -2042,10 +2004,6 @@ void USBHS_IRQHandler( void )
          {
              USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
          }
-     }
-     {
-         UINT32 li = ( Dbg_SetupLogIdx == 0U ) ? ( DBG_SETUP_LOG_NUM - 1U ) : ( (UINT32)Dbg_SetupLogIdx - 1U );
-         Dbg_SetupLog[ li * 3U + 2U ] = ( ( errflag == 0xFF ) ? 1U : 0U ) | ( (UINT32)len << 8 );
      }
      USBHSD->INT_FG = USBHS_SETUP_FLAG;
     }

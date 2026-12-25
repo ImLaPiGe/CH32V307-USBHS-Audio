@@ -1001,9 +1001,9 @@ extern UINT8  I2S_Adc_GetPacket( UINT8 **ppData, UINT16 *pLen );
 /* 32bit I2S半字序(MSB16在前)与USB小端32bit(LSB16在前)互换 */
 extern void   I2S_Swap16HalfWords( UINT8 *pBuf, UINT16 len );
 
-extern UINT8  MyDevDescr[ ];
-extern UINT8 MyCfgDescr_FS[ ];
-extern UINT8 MyCfgDescr_HS[ ];
+extern const UINT8 MyDevDescr[ ];
+extern const UINT8 MyCfgDescr_FS[ ];
+extern const UINT8 MyCfgDescr_HS[ ];
 extern const UINT8 KeyRepDesc[ ];
 extern const UINT8 MouseRepDesc[ ];
 extern const UINT8 MyLangDescr[ ];
