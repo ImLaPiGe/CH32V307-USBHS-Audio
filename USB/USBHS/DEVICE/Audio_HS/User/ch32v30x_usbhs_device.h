@@ -1021,6 +1021,11 @@ extern volatile UINT32 Audio_OutFreq;
 extern volatile UINT32 Audio_InFreq;
 extern volatile UINT8  Audio_OutReinitFlag;
 extern volatile UINT8  Audio_InReinitFlag;
+extern volatile UINT8  Audio_RecActive;
+extern volatile UINT16 Dbg_LastInFr;
+extern volatile UINT8  Dbg_InFrValid;
+extern volatile UINT16 Dbg_AdcCountMax;
+extern volatile UINT16 Audio_RecSinceInPkts;
 extern volatile UINT8  Audio_InI2sSlave;
 extern volatile UINT8  Audio_OutMclkEnable;
 extern volatile UINT8  Audio_InMclkEnable;
@@ -1037,7 +1042,9 @@ extern const UINT8 *Audio_Cfg_GetCfgDesc( UINT16 *pLen );
 /* 播放路径：USB OUT -> 环形缓冲 -> I2S2 DMA逐包输出；取一包音频，返回0表示无数据 */
 extern void   Audio_Play_FillOutput( UINT8 *pDst, UINT16 samples );
 /* 录音路径：I2S3输入 -> USB IN；由USB SOF中断调用取一包ADC数据，返回0表示暂无 */
-extern UINT8  I2S_Adc_GetPacket( UINT8 **ppData, UINT16 *pLen );
+extern void   I2S_Adc_ResetRead( void );
+extern UINT32 I2S_Adc_GetAvailBytes( void );
+extern UINT16 I2S_Adc_ReadBytes( UINT8 *dst, UINT16 bytes );
 /* 32bit I2S半字序(MSB16在前)与USB小端32bit(LSB16在前)互换 */
 extern void   I2S_Swap16HalfWords( UINT8 *pBuf, UINT16 len );
 

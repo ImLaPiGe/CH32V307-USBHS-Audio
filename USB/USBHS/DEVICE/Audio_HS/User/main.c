@@ -23,7 +23,8 @@ volatile UINT32 Dbg_DmaCalls = 0;
 volatile UINT32 Dbg_DmaLate = 0;
 volatile UINT32 Dbg_DmaSpur = 0;
 volatile UINT32 Dbg_AdcPkts = 0;        /* I2S3 ADC DMA收满包次数(录音侧时基) */
-volatile UINT32 Dbg_AdcDrop = 0;        /* ADC录音环满丢弃最旧包次数 */
+volatile UINT32 Dbg_AdcDrop = 0;        /* 录音流活动期间ADC环满丢新包次数(应为0) */
+volatile UINT16 Dbg_AdcCountMax = 0;    /* 录音流活动期间ADC环最大占用包数 */
 
 void DMA1_Channel5_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 void DMA2_Channel1_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
@@ -33,6 +34,7 @@ static __attribute__ ((aligned(4))) UINT8 I2S_Adc_Databuf[ RX_Buf_size ];
 static volatile UINT16 I2S_Adc_WrIdx = 0;
 static volatile UINT16 I2S_Adc_RdIdx = 0;
 static volatile UINT16 I2S_Adc_Count = 0;
+static volatile UINT16 I2S_Adc_RdOff = 0;    /* 当前读槽内已消费字节偏移 */
 
 /* 播放I2S2双缓冲(乒乓)：DMA循环模式连续搬运，HT/TC中断各填充一包，DMA不停顿 */
 static __attribute__ ((aligned(4))) UINT8 I2S_Tx_Buf[ 2 * EP3_PACKET_SIZE ];
@@ -52,26 +54,58 @@ void I2S_Swap16HalfWords( UINT8 *pBuf, UINT16 len )
     }
 }
 
-/* 从I2S ADC环形缓冲取一包(供USB IN完成中断装载EP3 IN)，返回0表示暂无数据
- * 调用方恒为USBHS中断(最高优先级)，不会被DMA2写侧中断抢占，无需关中断 */
-UINT8 I2S_Adc_GetPacket( UINT8 **ppData, UINT16 *pLen )
+/* 丢弃环形缓冲中已有数据(重新打开录音/切换采样率时调用)，从下一包开始同步 */
+void I2S_Adc_ResetRead( void )
 {
-    UINT8 ok = 0;
-    if( I2S_Adc_Count > 0 )
+    __disable_irq();
+    I2S_Adc_RdIdx = I2S_Adc_WrIdx;
+    I2S_Adc_RdOff = 0;
+    I2S_Adc_Count = 0;
+    if( Audio_RecActive )
     {
-        UINT16 idx = I2S_Adc_RdIdx;
-        *ppData = &I2S_Adc_Databuf[ idx * EP3_PACKET_SIZE ];
-        *pLen   = Audio_In_Packet_Size();
-        idx++;
-        if( idx >= EP3_RING_NUM )
-        {
-            idx = 0;
-        }
-        I2S_Adc_RdIdx = idx;
-        I2S_Adc_Count--;
-        ok = 1;
+        Dbg_AdcDrop = 0;
+        Dbg_AdcCountMax = 0;
     }
-    return ok;
+    __enable_irq();
+}
+
+/* ADC环形缓冲中尚可读取的字节数(供USB异步IN按水位调整包长) */
+UINT32 I2S_Adc_GetAvailBytes( void )
+{
+    return (UINT32)I2S_Adc_Count * (UINT32)Audio_In_Packet_Size() - (UINT32)I2S_Adc_RdOff;
+}
+
+/* 从ADC环形缓冲读取任意字节数到dst(字节级消费，用于异步IN可变包长)：
+ * 只有整个槽消费完毕才释放槽位，避免当前槽被ADC DMA复用造成数据损坏。
+ * 调用方恒为USBHS中断(最高优先级)，不会被DMA2写侧中断抢占。 */
+UINT16 I2S_Adc_ReadBytes( UINT8 *dst, UINT16 bytes )
+{
+    UINT16 copied = 0;
+
+    while( copied < bytes && I2S_Adc_Count > 0U )
+    {
+        UINT16 pkt_len = Audio_In_Packet_Size();
+        UINT16 avail, need, take;
+        if( pkt_len == 0U ) break;
+        avail = (UINT16)( pkt_len - I2S_Adc_RdOff );
+        need  = (UINT16)( bytes - copied );
+        take  = ( avail < need ) ? avail : need;
+        memcpy( dst + copied,
+                &I2S_Adc_Databuf[ I2S_Adc_RdIdx * EP3_PACKET_SIZE + I2S_Adc_RdOff ],
+                take );
+        copied = (UINT16)( copied + take );
+        I2S_Adc_RdOff = (UINT16)( I2S_Adc_RdOff + take );
+        if( I2S_Adc_RdOff >= pkt_len )
+        {
+            I2S_Adc_RdOff = 0;
+            if( ++I2S_Adc_RdIdx >= EP3_RING_NUM )
+            {
+                I2S_Adc_RdIdx = 0;
+            }
+            I2S_Adc_Count--;
+        }
+    }
+    return copied;
 }
 
 /* 采样率 -> I2SPR分频值(32bit立体声, SYSCLK=122.88MHz)
@@ -220,6 +254,7 @@ void I2S_InApply( UINT32 freq )
     I2S_Adc_WrIdx = 0;
     I2S_Adc_RdIdx = 0;
     I2S_Adc_Count = 0;
+    I2S_Adc_RdOff = 0;
     __enable_irq();
 
     I2S3_RxConfig( freq, Audio_InI2sSlave );
@@ -360,27 +395,33 @@ void DMA2_Channel1_IRQHandler( void )
         }
 
         __disable_irq();
-        if( I2S_Adc_Count >= EP3_RING_NUM )
+        if( Audio_RecSinceInPkts < 0xFFFFU )
         {
-            Dbg_AdcDrop++;
-            /* 缓冲满则丢弃最旧一包 */
-            UINT16 rd = I2S_Adc_RdIdx + 1;
-            if( rd >= EP3_RING_NUM )
+            Audio_RecSinceInPkts++;
+        }
+        /* 环形缓冲始终保留1个空槽(容量EP3_RING_NUM-1)：
+         * 满时丢弃刚收的新包(不覆盖最旧有效槽)，避免硬件DMA正在写入/CPU正在拷贝
+         * 的槽被下一包覆盖，消除48k等相位条件下与USB IN DMA的读写竞争。 */
+        if( I2S_Adc_Count >= ( EP3_RING_NUM - 1U ) )
+        {
+            /* 仅统计录音流真正活动(距上次IN完成事件仅1~2包)时的溢出，
+             * 排除开流前/关流后主机未轮询期间的自然堆积 */
+            if( Audio_RecActive && Audio_RecSinceInPkts <= 2U )
             {
-                rd = 0;
+                Dbg_AdcDrop++;
             }
-            I2S_Adc_RdIdx = rd;
+            /* WrIdx保持不变，下包DMA仍写入当前空槽；旧数据全部保留 */
         }
         else
         {
             I2S_Adc_Count++;
+            slot++;
+            if( slot >= EP3_RING_NUM )
+            {
+                slot = 0;
+            }
+            I2S_Adc_WrIdx = slot;
         }
-        slot++;
-        if( slot >= EP3_RING_NUM )
-        {
-            slot = 0;
-        }
-        I2S_Adc_WrIdx = slot;
         __enable_irq();
 
         DMA2_Channel1->MADDR = (UINT32)&I2S_Adc_Databuf[ slot * EP3_PACKET_SIZE ];

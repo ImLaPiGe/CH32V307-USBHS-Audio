@@ -23,8 +23,18 @@ volatile UINT8  USBHS_Dev_Speed = 0x01;                                         
 volatile UINT8  USBHS_Int_Flag  = 0x00;                                         /* USB2.0高速设备中断标志 */
 
 
-/* 无接收数据时回传的静音数据 */
-__attribute__ ((aligned(4))) static UINT8 EP3_Tx_Zero[ EP3_PACKET_SIZE ];
+/* 麦克风USB IN发送缓冲(独立于ADC环形缓冲)；比标称包多1个立体声帧(8字节)，
+ * 用于异步IN按环形缓冲水位偶发±1帧来吸收ADC时钟与USB主机时钟的ppm频差 */
+__attribute__ ((aligned(4))) static UINT8 EP3_Tx_Zero[ EP3_PACKET_SIZE + 8U ];
+
+static UINT8 Mic_Warmup = 0;              /* 开流后前若干包为缓冲建立阶段，不计入稳态统计 */
+
+static void Mic_ResetStreamState( void )
+{
+    /* 清空ADC环形读侧，丢弃重置前的陈旧数据，保证录音从下一包开始连续 */
+    I2S_Adc_ResetRead( );
+    Mic_Warmup = 64U;
+}
 
 /* 播放样点环形缓冲：每样点2通道各32bit(8字节)，共2048样点(16KB)
  * 写侧为USB OUT中断，读侧为I2S2 DMA中断；双方各持单调累计计数，无锁访问
@@ -115,6 +125,10 @@ volatile UINT8  Audio_InI2sSlave  = 0;
 volatile UINT8  Audio_OutMclkEnable = 0;
 volatile UINT8  Audio_InMclkEnable  = 0;
 volatile UINT8  Audio_UsbReenumReq = 0;
+volatile UINT8  Audio_RecActive = 0;      /* 录音接口(接口2 alt=1)是否处于活动流状态 */
+volatile UINT16 Audio_RecSinceInPkts = 0; /* 距上次EP3 IN完成事件收到的ADC包数(用于区分流中溢出与停流堆积) */
+volatile UINT32 Dbg_MicPlus = 0;          /* 异步IN发送多1帧(包长+8字节)次数 */
+volatile UINT32 Dbg_MicMinus = 0;         /* 异步IN发送少1帧(包长-8字节)次数 */
 
 static volatile UINT8 Audio_FreqSetFlag = 0;
 static volatile UINT8 Audio_FreqSetClock = 0;      /* 0无 1=Out时钟 2=In时钟 */
@@ -874,6 +888,8 @@ const UINT8  MyCfgDescr_HS[ ] =
 static Audio_Cfg_t Audio_Cfg;
 static UINT8 ActiveCfgDescr[ sizeof(MyCfgDescr_HS) ];
 static UINT16 ActiveCfgDescrLen = 0;
+static UINT8 ActiveDevDescr[ 18 ];
+static UINT8 ActiveSerDescr[ 18 ];    /* 序列号字符串: "C307" + out_min/out_max/in_min/in_max */
 
 static UINT32 Audio_Cfg_Checksum( const UINT8 *p, UINT16 len )
 {
@@ -1004,6 +1020,34 @@ static void Audio_Cfg_BuildDescriptor( void )
     ActiveCfgDescrLen = di;
 }
 
+/* 根据采样率范围生成设备序列号字符串描述符:
+ * 范围变化时序列号变化，Windows 会将其作为新的USB设备实例并重建音频端点属性，
+ * 避免缓存旧的默认格式/采样率列表导致打开录音/播放设备报错。
+ * 串号格式: "C307" + out_min/out_max/in_min/in_max (每位字符'0'~'3')
+ */
+static void Audio_Cfg_BuildSerial( void )
+{
+    UINT8 i;
+    UINT8 s[ 8 ];
+    memcpy( ActiveDevDescr, MyDevDescr, sizeof( ActiveDevDescr ) );
+    ActiveDevDescr[ 16 ] = 3;                  /* iSerialNumber = 字符串索引3 */
+    s[ 0 ] = 'C';
+    s[ 1 ] = '3';
+    s[ 2 ] = '0';
+    s[ 3 ] = '7';
+    s[ 4 ] = (UINT8)( '0' + Audio_Cfg.out_min );
+    s[ 5 ] = (UINT8)( '0' + Audio_Cfg.out_max );
+    s[ 6 ] = (UINT8)( '0' + Audio_Cfg.in_min );
+    s[ 7 ] = (UINT8)( '0' + Audio_Cfg.in_max );
+    ActiveSerDescr[ 0 ] = sizeof( ActiveSerDescr );
+    ActiveSerDescr[ 1 ] = USB_DESCR_TYP_STRING;
+    for( i = 0; i < 8U; i++ )
+    {
+        ActiveSerDescr[ 2U + i * 2U ] = s[ i ];
+        ActiveSerDescr[ 3U + i * 2U ] = 0x00;
+    }
+}
+
 void Audio_Cfg_Init( void )
 {
     Audio_Cfg_t tmp;
@@ -1022,6 +1066,7 @@ void Audio_Cfg_Init( void )
     Audio_OutFreq = Audio_FreqTable[ Audio_Cfg.out_def ];
     Audio_InFreq  = Audio_FreqTable[ Audio_Cfg.in_def ];
     Audio_Cfg_BuildDescriptor();
+    Audio_Cfg_BuildSerial();
 }
 
 static void Audio_Cfg_SaveFlash( void )
@@ -1062,6 +1107,7 @@ void Audio_Cfg_ProcessPending( void )
     }
 
     Audio_Cfg_BuildDescriptor();
+    Audio_Cfg_BuildSerial();
     Audio_Cfg.checksum = Audio_Cfg_Checksum( (const UINT8 *)&Audio_Cfg, 16 );
     Audio_Cfg_SaveFlash();
 
@@ -1542,6 +1588,9 @@ void USBHS_Device_Endp_Init ( void )
     Hid_SetReportFlag = 0;
     Audio_ItfAlt[ 0 ] = 0;
     Audio_ItfAlt[ 1 ] = 0;
+    Audio_RecActive = 0;
+    Audio_RecSinceInPkts = 0xFFFFU;
+    Mic_ResetStreamState( );
 
     USBHSD->UEP3_TX_LEN  = 0;
     USBHSD->UEP3_TX_CTRL = USBHS_EP_T_RES_NAK;
@@ -1617,20 +1666,60 @@ void USBHS_Device_SetAddress( UINT32 address )
 /* 从ADC环形缓冲取下一包并装入EP3 IN(麦克风)；暂无数据时发静音 */
 static void Mic_LoadNextPacket( void )
 {
-    UINT8 *adc_pkt = NULL;
-    UINT16 adc_len = 0;
+    UINT16 pkt_bytes = Audio_In_Packet_Size();
+    UINT16 nom_frames, frames, bytes_need, got;
+    UINT32 avail_bytes;
 
-    if( I2S_Adc_GetPacket( &adc_pkt, &adc_len ) && adc_pkt != NULL && adc_len > 0 )
+    if( pkt_bytes == 0U ) pkt_bytes = 8U;
+    if( pkt_bytes > EP3_PACKET_SIZE ) pkt_bytes = EP3_PACKET_SIZE;
+    nom_frames = (UINT16)( pkt_bytes >> 3 );
+    if( nom_frames == 0U ) nom_frames = 1U;
+
+    avail_bytes = I2S_Adc_GetAvailBytes( );
+    if( Mic_Warmup )
     {
-        USBHSD->UEP3_TX_DMA = (UINT32)(UINT8 *)adc_pkt;
-        USBHSD->UEP3_TX_LEN = adc_len;
+        Mic_Warmup--;
     }
     else
     {
-        Dbg_MicZero++;
-        USBHSD->UEP3_TX_DMA = (UINT32)(UINT8 *)EP3_Tx_Zero;
-        USBHSD->UEP3_TX_LEN = Audio_In_Packet_Size();
+        /* 仅统计稳态IN事件时刻的环占用峰值(排除启动建立与停流堆积) */
+        UINT16 occ = (UINT16)( ( avail_bytes + pkt_bytes - 1U ) / pkt_bytes );
+        if( occ > Dbg_AdcCountMax ) Dbg_AdcCountMax = occ;
     }
+
+    /* 异步IN时钟漂移吸收：环形缓冲稳定在约10~14包之间；
+     * 水位偏高时偶发多发1个立体声帧(包长+8字节)，偏低时偶发少发1帧，
+     * 长期平均采样率跟随ADC时钟，不丢整包、不断流。 */
+    frames = nom_frames;
+    if( avail_bytes > (UINT32)pkt_bytes * 14U )
+    {
+        frames = (UINT16)( nom_frames + 1U );
+        if( Mic_Warmup == 0U ) Dbg_MicPlus++;
+    }
+    else if( avail_bytes < (UINT32)pkt_bytes * 10U && nom_frames > 1U )
+    {
+        frames = (UINT16)( nom_frames - 1U );
+        if( Mic_Warmup == 0U ) Dbg_MicMinus++;
+    }
+    if( frames > (UINT16)( sizeof( EP3_Tx_Zero ) >> 3 ) )
+    {
+        frames = (UINT16)( sizeof( EP3_Tx_Zero ) >> 3 );
+    }
+
+    bytes_need = (UINT16)( frames << 3 );           /* 每立体声帧8字节 */
+    got = I2S_Adc_ReadBytes( EP3_Tx_Zero, bytes_need );
+
+    if( got < bytes_need )
+    {
+        /* 仅启动瞬间或极端欠载才补零 */
+        Dbg_MicZero++;
+        memset( EP3_Tx_Zero + got, 0, (UINT16)( bytes_need - got ) );
+    }
+
+    __sync_synchronize();
+    USBHSD->UEP3_TX_DMA = (UINT32)(UINT8 *)EP3_Tx_Zero;
+    USBHSD->UEP3_TX_LEN = bytes_need;
+    __sync_synchronize();
     USBHSD->UEP3_TX_CTRL = USBHS_EP_T_TOG_0;
 }
 
@@ -1793,6 +1882,7 @@ void USBHS_IRQHandler( void )
                     {
                         Audio_InFreq = freq;
                         Audio_InReinitFlag = 1U;
+                        Mic_ResetStreamState( );
                         if( Audio_ItfAlt[ 1 ] == 1 )
                         {
                             Mic_LoadNextPacket( );
@@ -1849,6 +1939,7 @@ void USBHS_IRQHandler( void )
                 /* 端点3 IN(麦克风回传)发送完成：由IN完成事件驱动装载下一包数据，
                  * 不再使用SOF中断(避免SOF/OUT/IN事件竞争导致OUT丢包) */
                 Dbg_InEvt++;
+                Audio_RecSinceInPkts = 0;
                 {
                     /* 用FRAME_NO间隔统计IN完成是否漏事件(正常每微帧1次) */
                     UINT16 fr  = USBHSD->FRAME_NO & 0x7FFU;
@@ -2222,9 +2313,9 @@ void USBHS_IRQHandler( void )
                  switch( ( ( pMySetupReqPak->wValue ) >> 8 ) )
                  {
                      case USB_DESCR_TYP_DEVICE:
-                         /* 获取设备描述符 */
-                         pDescr = MyDevDescr;
-                         len = MyDevDescr[ 0 ];
+                         /* 获取设备描述符(动态序列号,用于配置范围变化时重建Windows端点) */
+                         pDescr = ActiveDevDescr;
+                         len = ActiveDevDescr[ 0 ];
                          break;
 
                      case USB_DESCR_TYP_CONFIG:
@@ -2263,9 +2354,9 @@ void USBHS_IRQHandler( void )
                                  break;
 
                              case 3:
-                                 /* USB序列号字符串描述符 */
-                                 pDescr = MySerNumInfo;
-                                 len = sizeof( MySerNumInfo );
+                                 /* USB序列号字符串描述符(动态: C307+采样率范围索引) */
+                                 pDescr = ActiveSerDescr;
+                                 len = ActiveSerDescr[ 0 ];
                                  break;
 
                              default:
@@ -2504,12 +2595,19 @@ void USBHS_IRQHandler( void )
                      Audio_ItfAlt[ 1 ] = alt;
                      if( alt == 1 )
                      {
-                         /* 麦克风流启动：装入首包，之后由IN完成事件续包 */
+                         Audio_RecActive = 1;
+                         Audio_RecSinceInPkts = 0xFFFFU;
+                         Mic_ResetStreamState( );
+                         Dbg_MicPlus = 0;
+                         Dbg_MicMinus = 0;
+                         Dbg_MicZero = 0;
                          Mic_LoadNextPacket( );
                      }
                      else
                      {
-                         USBHSD->UEP3_TX_LEN  = 0;
+                         Audio_RecActive = 0;
+                         Mic_ResetStreamState( );
+                         USBHSD->UEP3_TX_LEN = 0;
                          USBHSD->UEP3_TX_CTRL = USBHS_EP_T_RES_NAK;
                      }
                  }
