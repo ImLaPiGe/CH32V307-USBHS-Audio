@@ -341,6 +341,24 @@ void DMA2_Channel1_IRQHandler( void )
         /* I2S 32bit半字序 [MSB16,LSB16] -> USB小端32bit [LSB16,MSB16] */
         I2S_Swap16HalfWords( pData, pkt_bytes );
 
+        /* 麦克风 Feature Unit 音量/静音处理(对录音数据生效) */
+        {
+            UINT32 gain = Audio_InMute ? 0U : Audio_InGainQ15;
+            if( gain != 32768U )
+            {
+                UINT32 *ps = (UINT32 *)pData;
+                UINT16 ns = pkt_bytes >> 2;
+                UINT16 k;
+                for( k = 0; k < ns; k++ )
+                {
+                    INT32 s = (INT32)ps[ k ];
+                    if( gain == 0U ) s = 0;
+                    else s = (INT32)( ( (long long)s * (long long)(INT32)gain ) >> 15 );
+                    ps[ k ] = (UINT32)s;
+                }
+            }
+        }
+
         __disable_irq();
         if( I2S_Adc_Count >= EP3_RING_NUM )
         {

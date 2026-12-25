@@ -1024,6 +1024,8 @@ extern volatile UINT8  Audio_InReinitFlag;
 extern volatile UINT8  Audio_InI2sSlave;
 extern volatile UINT8  Audio_OutMclkEnable;
 extern volatile UINT8  Audio_InMclkEnable;
+extern volatile UINT8  Audio_InMute;            /* 麦克风硬件静音(Feature Unit ID5) */
+extern volatile UINT32 Audio_InGainQ15;         /* 麦克风线性增益 Q15 (32768=0dB) */
 extern volatile UINT8  Audio_UsbReenumReq;    /* 配置描述符变化后请求USB重枚举 */
 extern UINT16 Audio_Out_Packet_Size( void );
 extern UINT16 Audio_In_Packet_Size( void );

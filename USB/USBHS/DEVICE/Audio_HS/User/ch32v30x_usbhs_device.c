@@ -123,6 +123,43 @@ static volatile UINT8 Audio_CfgDescDirty = 0;
 static volatile UINT8 Hid_SetReportFlag = 0;
 static volatile UINT8 Hid_DataInEP0 = 0;          /* GET_REPORT数据已直接填入EP0_Databuf */
 
+/* Feature Unit 音量/静音状态(UAC2 2字节 8.8dB 定点数, 0=0dB, -15360=-60dB) */
+static volatile INT16 Audio_OutVolRaw = 0;
+static volatile INT16 Audio_InVolRaw = 0;
+static volatile UINT8 Audio_OutMute = 0;
+volatile UINT8 Audio_InMute = 0;
+static volatile UINT32 Audio_OutGainQ15 = 32768U;
+volatile UINT32 Audio_InGainQ15 = 32768U;
+static volatile UINT8 Audio_CtlSetFlag = 0;       /* 1=VOLUME 2=MUTE 待EP0 OUT数据解析 */
+static volatile UINT8 Audio_CtlSetOut = 0;        /* 1=播放Feature Unit(ID2) 0=录音(ID5) */
+
+/* 0dB~-60dB (1dB步进) 线性增益Q15查表 */
+static const UINT16 Audio_VolGainQ15[ 61 ] =
+{
+    32768, 29205, 26029, 23198, 20675, 18427, 16423, 14637,
+    13045, 11627, 10362,  9235,  8231,  7336,  6538,  5827,
+     5193,  4629,  4125,  3677,  3277,  2920,  2603,  2320,
+     2068,  1843,  1642,  1464,  1305,  1163,  1036,   924,
+      823,   734,   654,   583,   519,   463,   413,   368,
+      328,   292,   260,   232,   207,   184,   164,   146,
+      130,   116,   104,    92,    82,    73,    65,    58,
+       52,    46,    41,    37,    33
+};
+
+static UINT32 Audio_VolumeToGain( INT16 raw )
+{
+    UINT32 neg, idx, frac, g0, g1;
+    if( raw >= 0 ) return 32768U;
+    if( raw <= -15360 ) return Audio_VolGainQ15[ 60 ];
+    neg  = (UINT32)( -( (INT32)raw ) );
+    idx  = neg >> 8;
+    frac = neg & 0xFFU;
+    if( idx >= 60U ) return Audio_VolGainQ15[ 60 ];
+    g0 = Audio_VolGainQ15[ idx ];
+    g1 = Audio_VolGainQ15[ idx + 1U ];
+    return g0 - ( ( ( g0 - g1 ) * frac ) >> 8 );
+}
+
 /* 采样率索引表: 0=48K 1=96K 2=192K 3=384K */
 static const UINT32 Audio_FreqTable[ 4 ] = {
     USBD_AUDIO_FREQ_48K, USBD_AUDIO_FREQ_96K, USBD_AUDIO_FREQ_192K, USBD_AUDIO_FREQ_HS
@@ -205,11 +242,38 @@ static void Audio_Play_Push( const UINT8 *pSrc, UINT16 bytes )
         Dbg_Overflow++;
         return;                                     /* 极端溢出丢弃本包，正常伺服不会触发 */
     }
-    for( i = 0; i < n; i++ )
     {
-        UINT32 slot = ( wr + i ) & TX_RING_MASK;
-        EP3_TxRing[ slot * 2 ]     = Sw16( src[ i * 2 ] );
-        EP3_TxRing[ slot * 2 + 1 ] = Sw16( src[ i * 2 + 1 ] );
+        UINT32 gain = Audio_OutMute ? 0U : Audio_OutGainQ15;
+        if( gain == 32768U )
+        {
+            for( i = 0; i < n; i++ )
+            {
+                UINT32 slot = ( wr + i ) & TX_RING_MASK;
+                EP3_TxRing[ slot * 2 ]     = Sw16( src[ i * 2 ] );
+                EP3_TxRing[ slot * 2 + 1 ] = Sw16( src[ i * 2 + 1 ] );
+            }
+        }
+        else
+        {
+            for( i = 0; i < n; i++ )
+            {
+                UINT32 slot = ( wr + i ) & TX_RING_MASK;
+                INT32 s0 = (INT32)src[ i * 2 ];
+                INT32 s1 = (INT32)src[ i * 2 + 1 ];
+                if( gain == 0U )
+                {
+                    s0 = 0;
+                    s1 = 0;
+                }
+                else
+                {
+                    s0 = (INT32)( ( (long long)s0 * (long long)(INT32)gain ) >> 15 );
+                    s1 = (INT32)( ( (long long)s1 * (long long)(INT32)gain ) >> 15 );
+                }
+                EP3_TxRing[ slot * 2 ]     = Sw16( (UINT32)s0 );
+                EP3_TxRing[ slot * 2 + 1 ] = Sw16( (UINT32)s1 );
+            }
+        }
     }
     __asm__ volatile( "" ::: "memory" );
     EP3_TxWrTotal = wr + n;
@@ -1740,6 +1804,35 @@ void USBHS_IRQHandler( void )
                         }
                     }
                 }
+                else if( Audio_CtlSetFlag )
+                {
+                    UINT8 ctl_type = Audio_CtlSetFlag;
+                    UINT8 ctl_out  = Audio_CtlSetOut;
+                    Audio_CtlSetFlag = 0;
+                    Audio_CtlSetOut  = 0;
+                    if( ctl_type == 2U ) /* MUTE */
+                    {
+                        UINT8 m = ( EP0_Databuf[ 0 ] != 0U ) ? 1U : 0U;
+                        if( ctl_out ) Audio_OutMute = m;
+                        else          Audio_InMute  = m;
+                    }
+                    else if( ctl_type == 1U ) /* VOLUME */
+                    {
+                        INT16 raw = (INT16)( (UINT16)EP0_Databuf[ 0 ] | ( (UINT16)EP0_Databuf[ 1 ] << 8 ) );
+                        if( raw > 0 ) raw = 0;
+                        if( raw < -15360 ) raw = -15360;
+                        if( ctl_out )
+                        {
+                            Audio_OutVolRaw  = raw;
+                            Audio_OutGainQ15 = Audio_VolumeToGain( raw );
+                        }
+                        else
+                        {
+                            Audio_InVolRaw  = raw;
+                            Audio_InGainQ15 = Audio_VolumeToGain( raw );
+                        }
+                    }
+                }
                 else if( Hid_SetReportFlag )
                 {
                     Hid_SetReportFlag = 0;
@@ -1862,6 +1955,8 @@ void USBHS_IRQHandler( void )
      errflag = 0x00;
      Audio_FreqSetFlag = 0;
      Audio_FreqSetClock = 0;
+     Audio_CtlSetFlag = 0;
+     Audio_CtlSetOut = 0;
      Hid_SetReportFlag = 0;
      Hid_DataInEP0 = 0;
 
@@ -2030,18 +2125,23 @@ void USBHS_IRQHandler( void )
              }
              else if( entity == AUDIO_HEADSET_FEATURE_UNIT_ID || entity == AUDIO_MICPHONE_FEATURE_UNIT_ID )
              {
-                 /* 播放/麦克风 Feature Unit: 静音 / 音量(仅应答，回环音频不做处理) */
+                 /* 播放(ID2)/麦克风(ID5) Feature Unit: 静音与音量均实际作用到音频数据 */
+                 UINT8 is_out_fu = ( entity == AUDIO_HEADSET_FEATURE_UNIT_ID ) ? 1U : 0U;
                  if( cs == 0x01 ) /* MUTE */
                  {
                      if( is_get && req == 0x01 ) /* GET_CUR */
                      {
-                         static UINT8 mute_cur[ 1 ] = { 0x00 };
-                         pDescr = mute_cur;
-                         len = sizeof( mute_cur );
+                         pDescr = is_out_fu ? (const UINT8 *)&Audio_OutMute : (const UINT8 *)&Audio_InMute;
+                         len = 1;
                      }
-                     else if( !is_get && req == 0x01 ) /* SET_CUR */
+                     else if( !is_get && req == 0x01 ) /* SET_CUR: 1字节数据阶段解析 */
                      {
-                         USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
+                         if( pMySetupReqPak->wLength >= 1 )
+                         {
+                             Audio_CtlSetFlag = 2;
+                             Audio_CtlSetOut = is_out_fu;
+                             USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
+                         }
                          pDescr = EP0_Databuf;
                          len = 0;
                      }
@@ -2052,13 +2152,12 @@ void USBHS_IRQHandler( void )
                  }
                  else if( cs == 0x02 ) /* VOLUME */
                  {
-                     if( is_get && req == 0x01 ) /* GET_CUR: 0dB */
+                     if( is_get && req == 0x01 ) /* GET_CUR */
                      {
-                         static UINT8 vol_cur[ 2 ] = { 0x00, 0x00 };
-                         pDescr = vol_cur;
-                         len = sizeof( vol_cur );
+                         pDescr = is_out_fu ? (const UINT8 *)&Audio_OutVolRaw : (const UINT8 *)&Audio_InVolRaw;
+                         len = 2;
                      }
-                     else if( is_get && req == 0x02 ) /* GET_RANGE */
+                     else if( is_get && req == 0x02 ) /* GET_RANGE: -60dB~0dB, 1dB步进 */
                      {
                          static UINT8 vol_range[ 8 ] =
                          {
@@ -2070,9 +2169,14 @@ void USBHS_IRQHandler( void )
                          pDescr = vol_range;
                          len = sizeof( vol_range );
                      }
-                     else if( !is_get && req == 0x01 ) /* SET_CUR */
+                     else if( !is_get && req == 0x01 ) /* SET_CUR: 2字节数据阶段解析 */
                      {
-                         USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
+                         if( pMySetupReqPak->wLength >= 2 )
+                         {
+                             Audio_CtlSetFlag = 1;
+                             Audio_CtlSetOut = is_out_fu;
+                             USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
+                         }
                          pDescr = EP0_Databuf;
                          len = 0;
                      }
