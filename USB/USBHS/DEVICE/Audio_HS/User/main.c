@@ -14,8 +14,9 @@ SPI3-I2S3(RX): WS-PA15  CK-PB3   SD-PB5   (MCK-PC7 未使用)
 #include "ch32v30x_usbhs_device.h"
 #include "debug.h"
 
-void I2S_DMA_Init(UINT32 freq);
-void I2S_ApplyFreq(UINT32 freq);
+void I2S_DMA_Init(void);
+void I2S_OutApply(UINT32 freq);
+void I2S_InApply(UINT32 freq);
 
 /* 调试计数：检测I2S DMA半传输/全传输中断是否迟到(同时挂起) */
 volatile UINT32 Dbg_DmaCalls = 0;
@@ -60,7 +61,7 @@ UINT8 I2S_Adc_GetPacket( UINT8 **ppData, UINT16 *pLen )
     {
         UINT16 idx = I2S_Adc_RdIdx;
         *ppData = &I2S_Adc_Databuf[ idx * EP3_PACKET_SIZE ];
-        *pLen   = Audio_Packet_Size();
+        *pLen   = Audio_In_Packet_Size();
         idx++;
         if( idx >= EP3_RING_NUM )
         {
@@ -86,24 +87,46 @@ static UINT16 I2S_DivValue( UINT32 freq )
     }
 }
 
-/* I2S2 MasterTx：输出到外部DAC (MCLK不输出) */
+/* MCLK=256fs 仅 48K/96K 可由 122.88MHz 整数分频精确生成:
+ * 48K: D=10 -> I2SPR=0x205 (I2SDIV=5,ODD=0,MCKOE=1) MCLK=12.288MHz
+ * 96K: D=5  -> I2SPR=0x302 (I2SDIV=2,ODD=1,MCKOE=1) MCLK=24.576MHz
+ * 192K/384K 256fs 需 D=2.5/1.25 无法整数生成，自动关闭MCLK输出以保持I2S采样率正确 */
+static UINT8 I2S_MclkCan( UINT32 freq )
+{
+    return ( freq == USBD_AUDIO_FREQ_48K || freq == USBD_AUDIO_FREQ_96K ) ? 1U : 0U;
+}
+
+static UINT16 I2S_SprValue( UINT32 freq, UINT8 mclk_on )
+{
+    if( mclk_on )
+    {
+        if( freq == USBD_AUDIO_FREQ_48K ) return 0x0205;
+        if( freq == USBD_AUDIO_FREQ_96K ) return 0x0302;
+    }
+    return I2S_DivValue( freq );
+}
+
+/* I2S2 输出到外部DAC：固定主机模式，不支持从模式；MCLK可选(PC6) */
 static void I2S2_TxConfig( UINT32 freq )
 {
     GPIO_InitTypeDef GPIO_InitStructure = {0};
     I2S_InitTypeDef  I2S_InitStructure = {0};
+    UINT8 mclk_on = ( Audio_OutMclkEnable && I2S_MclkCan( freq ) ) ? 1U : 0U;
 
     RCC_APB1PeriphClockCmd( RCC_APB1Periph_SPI2, ENABLE );
     RCC_APB2PeriphClockCmd( RCC_APB2Periph_GPIOB | RCC_APB2Periph_GPIOC, ENABLE );
 
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_12 | GPIO_Pin_13;    /* WS CK */
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_12 | GPIO_Pin_13;    /* WS CK 主机输出 */
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init( GPIOB, &GPIO_InitStructure );
 
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_15;                  /* SD */
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_15;                  /* SD 输出 */
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF_PP;
     GPIO_Init( GPIOB, &GPIO_InitStructure );
 
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_6;                   /* MCK脚(保持原配置,不输出MCLK) */
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_6;                   /* I2S2 MCK: 可选输出到外部DAC */
+    GPIO_InitStructure.GPIO_Mode = mclk_on ? GPIO_Mode_AF_PP : GPIO_Mode_IN_FLOATING;
     GPIO_Init( GPIOC, &GPIO_InitStructure );
 
     SPI_I2S_DeInit( SPI2 );
@@ -111,24 +134,26 @@ static void I2S2_TxConfig( UINT32 freq )
     I2S_InitStructure.I2S_Mode = I2S_Mode_MasterTx;
     I2S_InitStructure.I2S_Standard = I2S_Standard_Phillips;
     I2S_InitStructure.I2S_DataFormat = I2S_DataFormat_32b;
-    I2S_InitStructure.I2S_MCLKOutput = I2S_MCLKOutput_Disable;
+    I2S_InitStructure.I2S_MCLKOutput = mclk_on ? I2S_MCLKOutput_Enable : I2S_MCLKOutput_Disable;
     I2S_InitStructure.I2S_AudioFreq = freq;
     I2S_InitStructure.I2S_CPOL = I2S_CPOL_Low;
     I2S_Init( SPI2, &I2S_InitStructure );
-    SPI2->I2SPR = I2S_DivValue( freq );
+    SPI2->I2SPR = I2S_SprValue( freq, mclk_on );
 }
 
-/* I2S3 MasterRx：从外部ADC采集 (MCLK不输出) */
-static void I2S3_RxConfig( UINT32 freq )
+/* I2S3 从外部ADC采集；slave=1时WS/CK/SD均为输入(外部ADC提供时钟)。
+ * Master模式下MCLK可选(PC7,仅48k/96k)；Slave模式下不输出MCLK。 */
+static void I2S3_RxConfig( UINT32 freq, UINT8 slave )
 {
     GPIO_InitTypeDef GPIO_InitStructure = {0};
     I2S_InitTypeDef  I2S_InitStructure = {0};
+    UINT8 mclk_on = ( !slave && Audio_InMclkEnable && I2S_MclkCan( freq ) ) ? 1U : 0U;
 
     RCC_APB1PeriphClockCmd( RCC_APB1Periph_SPI3, ENABLE );
-    RCC_APB2PeriphClockCmd( RCC_APB2Periph_AFIO | RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB, ENABLE );
+    RCC_APB2PeriphClockCmd( RCC_APB2Periph_AFIO | RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB | RCC_APB2Periph_GPIOC, ENABLE );
 
     GPIO_InitStructure.GPIO_Pin = GPIO_Pin_15;                  /* I2S3_WS */
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF_PP;
+    GPIO_InitStructure.GPIO_Mode = slave ? GPIO_Mode_IN_FLOATING : GPIO_Mode_AF_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init( GPIOA, &GPIO_InitStructure );
 
@@ -139,40 +164,34 @@ static void I2S3_RxConfig( UINT32 freq )
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
     GPIO_Init( GPIOB, &GPIO_InitStructure );
 
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_7;                   /* I2S3 MCK(PC7): 仅Master且48k/96k可输出 */
+    GPIO_InitStructure.GPIO_Mode = mclk_on ? GPIO_Mode_AF_PP : GPIO_Mode_IN_FLOATING;
+    GPIO_Init( GPIOC, &GPIO_InitStructure );
+
     SPI_I2S_DeInit( SPI3 );
 
-    I2S_InitStructure.I2S_Mode = I2S_Mode_MasterRx;
+    I2S_InitStructure.I2S_Mode = slave ? I2S_Mode_SlaveRx : I2S_Mode_MasterRx;
     I2S_InitStructure.I2S_Standard = I2S_Standard_Phillips;
     I2S_InitStructure.I2S_DataFormat = I2S_DataFormat_32b;
-    I2S_InitStructure.I2S_MCLKOutput = I2S_MCLKOutput_Disable;
+    I2S_InitStructure.I2S_MCLKOutput = mclk_on ? I2S_MCLKOutput_Enable : I2S_MCLKOutput_Disable;
     I2S_InitStructure.I2S_AudioFreq = freq;
     I2S_InitStructure.I2S_CPOL = I2S_CPOL_Low;
     I2S_Init( SPI3, &I2S_InitStructure );
-    SPI3->I2SPR = I2S_DivValue( freq );
+    SPI3->I2SPR = I2S_SprValue( freq, mclk_on );
 }
 
-/* 按当前采样率启动I2S与DMA(初始化与采样率切换共用) */
-void I2S_ApplyFreq( UINT32 freq )
+/* 按当前输出采样率/主从模式启动 I2S2 + DMA1 Channel5 */
+void I2S_OutApply( UINT32 freq )
 {
-    UINT16 pkt_bytes = Audio_Packet_Size();                     /* 每125us一包字节数 */
+    UINT16 pkt_bytes = Audio_Out_Packet_Size();                 /* 每125us一包字节数 */
     UINT16 pkt_words = pkt_bytes / 2;                           /* 每包半字个数 */
     UINT16 pkt_samples = pkt_bytes / 8;                         /* 每包样点个数 */
 
     DMA_Cmd( DMA1_Channel5, DISABLE );
-    DMA_Cmd( DMA2_Channel1, DISABLE );
     SPI_I2S_DMACmd( SPI2, SPI_I2S_DMAReq_Tx, DISABLE );
-    SPI_I2S_DMACmd( SPI3, SPI_I2S_DMAReq_Rx, DISABLE );
     I2S_Cmd( SPI2, DISABLE );
-    I2S_Cmd( SPI3, DISABLE );
-
-    __disable_irq();
-    I2S_Adc_WrIdx = 0;
-    I2S_Adc_RdIdx = 0;
-    I2S_Adc_Count = 0;
-    __enable_irq();
 
     I2S2_TxConfig( freq );
-    I2S3_RxConfig( freq );
 
     /* 播放DMA: 循环模式双缓冲(乒乓)，HT/TC中断各填一半，DMA不停顿 */
     Audio_Play_FillOutput( &I2S_Tx_Buf[ 0 ], pkt_samples );
@@ -182,21 +201,41 @@ void I2S_ApplyFreq( UINT32 freq )
     DMA_ClearITPendingBit( DMA1_IT_HT5 );
     DMA_ClearITPendingBit( DMA1_IT_TC5 );
 
+    I2S_Cmd( SPI2, ENABLE );
+    SPI_I2S_DMACmd( SPI2, SPI_I2S_DMAReq_Tx, ENABLE );
+    DMA_Cmd( DMA1_Channel5, ENABLE );
+}
+
+/* 按当前输入采样率/主从模式启动 I2S3 + DMA2 Channel1 */
+void I2S_InApply( UINT32 freq )
+{
+    UINT16 pkt_bytes = Audio_In_Packet_Size();                  /* 每125us一包字节数 */
+    UINT16 pkt_words = pkt_bytes / 2;                           /* 每包半字个数 */
+
+    DMA_Cmd( DMA2_Channel1, DISABLE );
+    SPI_I2S_DMACmd( SPI3, SPI_I2S_DMAReq_Rx, DISABLE );
+    I2S_Cmd( SPI3, DISABLE );
+
+    __disable_irq();
+    I2S_Adc_WrIdx = 0;
+    I2S_Adc_RdIdx = 0;
+    I2S_Adc_Count = 0;
+    __enable_irq();
+
+    I2S3_RxConfig( freq, Audio_InI2sSlave );
+
     /* 录音DMA: 正常模式，每个TC中断收满一包后重装 */
     DMA2_Channel1->MADDR = (UINT32)I2S_Adc_Databuf;
     DMA2_Channel1->CNTR  = pkt_words;
     DMA_ClearITPendingBit( DMA2_IT_TC1 );
 
-    I2S_Cmd( SPI2, ENABLE );
     I2S_Cmd( SPI3, ENABLE );
-    SPI_I2S_DMACmd( SPI2, SPI_I2S_DMAReq_Tx, ENABLE );
     SPI_I2S_DMACmd( SPI3, SPI_I2S_DMAReq_Rx, ENABLE );
-    DMA_Cmd( DMA1_Channel5, ENABLE );
     DMA_Cmd( DMA2_Channel1, ENABLE );
 }
 
 /* I2S与DMA初始化(上电调用一次) */
-void I2S_DMA_Init( UINT32 freq )
+void I2S_DMA_Init(void)
 {
     DMA_InitTypeDef  DMA_InitStructure = {0};
     NVIC_InitTypeDef NVIC_InitStructure = {0};
@@ -204,15 +243,15 @@ void I2S_DMA_Init( UINT32 freq )
     RCC_AHBPeriphClockCmd( RCC_AHBPeriph_DMA1 | RCC_AHBPeriph_DMA2, ENABLE );
     RCC_APB1PeriphClockCmd( RCC_APB1Periph_SPI2 | RCC_APB1Periph_SPI3, ENABLE );
 
-    I2S2_TxConfig( freq );
-    I2S3_RxConfig( freq );
+    I2S2_TxConfig( Audio_OutFreq );
+    I2S3_RxConfig( Audio_InFreq, Audio_InI2sSlave );
 
     /* 播放DMA1_Channel5: 循环模式双缓冲(乒乓)，HT/TC中断各填一半 */
     DMA_DeInit( DMA1_Channel5 );
     DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)&SPI2->DATAR;
     DMA_InitStructure.DMA_MemoryBaseAddr = (u32)I2S_Tx_Buf;
     DMA_InitStructure.DMA_DIR = DMA_DIR_PeripheralDST;
-    DMA_InitStructure.DMA_BufferSize = Audio_Packet_Size(); /* 双半缓冲总半字数 */
+    DMA_InitStructure.DMA_BufferSize = Audio_Out_Packet_Size(); /* 双半缓冲总半字数 */
     DMA_InitStructure.DMA_PeripheralInc = DMA_PeripheralInc_Disable;
     DMA_InitStructure.DMA_MemoryInc = DMA_MemoryInc_Enable;
     DMA_InitStructure.DMA_PeripheralDataSize = DMA_PeripheralDataSize_HalfWord;
@@ -227,7 +266,7 @@ void I2S_DMA_Init( UINT32 freq )
     DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)&SPI3->DATAR;
     DMA_InitStructure.DMA_MemoryBaseAddr = (u32)I2S_Adc_Databuf;
     DMA_InitStructure.DMA_DIR = DMA_DIR_PeripheralSRC;
-    DMA_InitStructure.DMA_BufferSize = Audio_Packet_Size() / 2;
+    DMA_InitStructure.DMA_BufferSize = Audio_In_Packet_Size() / 2;
     DMA_InitStructure.DMA_PeripheralInc = DMA_PeripheralInc_Disable;
     DMA_InitStructure.DMA_MemoryInc = DMA_MemoryInc_Enable;
     DMA_InitStructure.DMA_PeripheralDataSize = DMA_PeripheralDataSize_HalfWord;
@@ -258,13 +297,14 @@ void I2S_DMA_Init( UINT32 freq )
     NVIC_Init( &NVIC_InitStructure );
     SetVTFIRQ( (u32)DMA2_Channel1_IRQHandler, DMA2_Channel1_IRQn, 2, ENABLE );
 
-    I2S_ApplyFreq( freq );
+    I2S_OutApply( Audio_OutFreq );
+    I2S_InApply( Audio_InFreq );
 }
 
 /* I2S2 TX DMA循环乒乓中断：HT/TC各填刚播完的一半，DMA不停顿 */
 void DMA1_Channel5_IRQHandler( void )
 {
-    UINT16 pkt_bytes = Audio_Packet_Size();
+    UINT16 pkt_bytes = Audio_Out_Packet_Size();
     UINT16 pkt_samples = pkt_bytes >> 3;
 
     if( ( DMA_GetITStatus( DMA1_IT_HT5 ) != RESET ) && ( DMA_GetITStatus( DMA1_IT_TC5 ) != RESET ) )
@@ -291,7 +331,7 @@ void DMA2_Channel1_IRQHandler( void )
     if( DMA_GetITStatus( DMA2_IT_TC1 ) != RESET )
     {
         UINT16 slot = I2S_Adc_WrIdx;
-        UINT16 pkt_bytes = Audio_Packet_Size();
+        UINT16 pkt_bytes = Audio_In_Packet_Size();
         UINT8 *pData = &I2S_Adc_Databuf[ slot * EP3_PACKET_SIZE ];
 
         Dbg_AdcPkts++;
@@ -343,8 +383,11 @@ int main(void)
 //  SDI_Printf_Enable();
 //  printf("SystemClk:%d\r\n",SystemCoreClock);
 
-    /* I2S输出(DAC)与I2S输入(ADC)初始化，默认192K */
-    I2S_DMA_Init( USBD_AUDIO_FREQ_DEF );
+    /* 读取Flash持久化配置(采样率范围/默认采样率/I2S主从)并构建动态描述符 */
+    Audio_Cfg_Init();
+
+    /* I2S输出(DAC)与I2S输入(ADC)初始化 */
+    I2S_DMA_Init( );
 
     /* USB20 device init */
     USBHS_RCC_Init( );                                                         /* USB2.0高速设备RCC初始化 */
@@ -360,11 +403,29 @@ int main(void)
 
     while(1)
     {
-        /* 采样率变化后按新采样率重新配置I2S分频与DMA */
-        if( Audio_I2S_ReinitFlag )
+        /* HID配置写入后：应用配置、保存Flash、必要时重建描述符 */
+        Audio_Cfg_ProcessPending();
+        /* 采样率变化后分别重新配置输出/输入I2S */
+        if( Audio_OutReinitFlag )
         {
-            Audio_I2S_ReinitFlag = 0;
-            I2S_ApplyFreq( Audio_SampleFreq );
+            Audio_OutReinitFlag = 0;
+            I2S_OutApply( Audio_OutFreq );
+        }
+        if( Audio_InReinitFlag )
+        {
+            Audio_InReinitFlag = 0;
+            I2S_InApply( Audio_InFreq );
+        }
+        /* 采样率范围变化导致描述符变化：软件重枚举让Windows重新读取配置描述符 */
+        if( Audio_UsbReenumReq )
+        {
+            Audio_UsbReenumReq = 0;
+            Delay_Ms( 50 );
+            USBHS_Device_Init( DISABLE );
+            Delay_Ms( 100 );
+            USBHS_Device_Init( ENABLE );
+            Audio_OutReinitFlag = 1;
+            Audio_InReinitFlag  = 1;
         }
     }
 }

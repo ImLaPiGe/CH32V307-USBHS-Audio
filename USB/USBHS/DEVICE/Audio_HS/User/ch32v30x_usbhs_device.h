@@ -800,7 +800,33 @@ typedef struct __PACKED _UDISK_BOC_CSW {/* status of BulkOnly USB-FlashDisk */
 #define AUDIO_MICPHONE_IN_TERMINAL_ID                 0x04
 #define AUDIO_MICPHONE_FEATURE_UNIT_ID                0x05
 #define AUDIO_MICPHONE_OUT_TERMINAL_ID                0x06
-#define AUDIO_CLOCK_ID                                0x07
+#define AUDIO_OUT_CLOCK_ID                            0x07   /* 播放(I2S2/OUT)独立时钟源 */
+#define AUDIO_IN_CLOCK_ID                             0x08   /* 录音(I2S3/IN)独立时钟源 */
+
+/* ---------------- HID 配置接口(接口3) / 持久化配置 ---------------- */
+#define AUDIO_CFG_MAGIC                               0x37303343U  /* "C307" little-endian */
+#define AUDIO_CFG_VERSION                             1U
+#define AUDIO_CFG_REPORT_SIZE                         64U
+#define AUDIO_CFG_FLAG_IN_SLAVE                       0x02U   /* ADC(I2S3)外部时钟输入(从机)模式 */
+#define AUDIO_CFG_FLAG_IN_SINGLE                      0x04U   /* ADC单频率锁定: 仅允许 in_def 对应的一个采样率 */
+#define AUDIO_CFG_FLAG_OUT_MCLK                       0x08U   /* 可选: CH32 I2S2 输出MCLK(PC6, 256fs, 仅48k/96k) */
+#define AUDIO_CFG_FLAG_IN_MCLK                        0x10U   /* 可选: CH32 I2S3 输出MCLK(PC7, 256fs, 仅Master且48k/96k) */
+
+typedef struct __attribute__((packed))
+{
+    UINT32 magic;            /* "C307" */
+    UINT8  version;          /* 1 */
+    UINT8  flags;            /* bit1: ADC(I2S3)外部时钟从模式; bit2: ADC单频率锁定; bit0保留恒0(DAC仅主机) */
+    UINT8  out_min;          /* 输出允许最低采样率索引 0..3 => 48/96/192/384k */
+    UINT8  out_max;          /* 输出允许最高采样率索引 */
+    UINT8  in_min;           /* 输入允许最低采样率索引 */
+    UINT8  in_max;           /* 输入允许最高采样率索引 */
+    UINT8  out_def;          /* 输出默认采样率索引(需在 out_min..out_max 内) */
+    UINT8  in_def;           /* 输入默认采样率索引(需在 in_min..in_max 内) */
+    UINT8  reserved[ 2 ];
+    UINT16 pad;
+    UINT32 checksum;         /* 对前16字节的校验和 */
+} Audio_Cfg_t;
 
 #define CONTROL_BITMAP_NONE                           (0x00)
 #define CONTROL_BITMAP_RO                             (0x01)
@@ -990,10 +1016,22 @@ extern __attribute__ ((aligned(16))) UINT8 EP0_Databuf[ DEF_USBD_UEP0_SIZE ];   
 #define EP3_RING_NUM      24U                                                  /* 环形缓冲包数量(约3ms, 受32K RAM限制) */
 #define RX_Buf_size       (EP3_RING_NUM * EP3_PACKET_SIZE)
 
-/* 当前采样率 / 采样率变更后通知主循环重配I2S */
-extern volatile UINT32 Audio_SampleFreq;
-extern volatile UINT8  Audio_I2S_ReinitFlag;
-extern UINT16 Audio_Packet_Size( void );
+/* 播放/录音独立采样率；变更后通知主循环分别重配 I2S2/I2S3 */
+extern volatile UINT32 Audio_OutFreq;
+extern volatile UINT32 Audio_InFreq;
+extern volatile UINT8  Audio_OutReinitFlag;
+extern volatile UINT8  Audio_InReinitFlag;
+extern volatile UINT8  Audio_InI2sSlave;
+extern volatile UINT8  Audio_OutMclkEnable;
+extern volatile UINT8  Audio_InMclkEnable;
+extern volatile UINT8  Audio_UsbReenumReq;    /* 配置描述符变化后请求USB重枚举 */
+extern UINT16 Audio_Out_Packet_Size( void );
+extern UINT16 Audio_In_Packet_Size( void );
+extern void Audio_Cfg_Init( void );
+extern void Audio_Cfg_ProcessPending( void );
+extern void Audio_Cfg_GetReport( UINT8 *buf64 );
+extern UINT8 Audio_Cfg_SetReport( const UINT8 *buf64 );
+extern const UINT8 *Audio_Cfg_GetCfgDesc( UINT16 *pLen );
 /* 播放路径：USB OUT -> 环形缓冲 -> I2S2 DMA逐包输出；取一包音频，返回0表示无数据 */
 extern void   Audio_Play_FillOutput( UINT8 *pDst, UINT16 samples );
 /* 录音路径：I2S3输入 -> USB IN；由USB SOF中断调用取一包ADC数据，返回0表示暂无 */
@@ -1004,6 +1042,7 @@ extern void   I2S_Swap16HalfWords( UINT8 *pBuf, UINT16 len );
 extern const UINT8 MyDevDescr[ ];
 extern const UINT8 MyCfgDescr_FS[ ];
 extern const UINT8 MyCfgDescr_HS[ ];
+extern const UINT8 MyHidReportDesc[ ];
 extern const UINT8 KeyRepDesc[ ];
 extern const UINT8 MouseRepDesc[ ];
 extern const UINT8 MyLangDescr[ ];

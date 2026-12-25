@@ -1,5 +1,6 @@
 
 #include "ch32v30x_usbhs_device.h"
+#include "ch32v30x_flash.h"
 
 
 void USBHS_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
@@ -87,6 +88,17 @@ volatile UINT32 Dbg_InGapCnt = 0;       /* IN事件间隔>1微帧的次数 */
 volatile UINT32 Dbg_InGapSum = 0;       /* IN缺失微帧总数(sum(gap-1)) */
 volatile UINT32 Dbg_InGapMax = 0;       /* IN最大间隔(微帧) */
 volatile UINT32 Dbg_MicZero = 0;        /* 麦克风取ADC包为空回退静音次数 */
+/* 主机下发内容异常检测(主机CPU高负载时区分“USB丢包”与“主机送来重复/静音数据”) */
+volatile UINT32 Dbg_PktDup = 0;         /* 与上一包完全相同的非静音包次数 */
+volatile UINT32 Dbg_PktZero = 0;        /* 全零(静音)包次数 */
+volatile UINT16 Dbg_PktDupRunMax = 0;   /* 连续重复包最大长度 */
+volatile UINT32 Dbg_ZeroRunCnt = 0;     /* 非零包流中出现全零静音段的次数 */
+volatile UINT16 Dbg_LastZeroRun = 0;    /* 最近一次全零静音段的连续包数 */
+static UINT32 EP3_LastPktHash = 0;
+static UINT16 EP3_LastPktLen = 0;
+static UINT8  EP3_LastPktValid = 0;
+static UINT16 EP3_PktDupRun = 0;
+static UINT32 EP3_ZeroRun = 0;
 volatile UINT16 Dbg_LastInFr = 0;       /* 上次IN事件的FRAME_NO */
 volatile UINT16 Dbg_LastOutFr = 0;      /* 上次OUT事件的FRAME_NO */
 volatile UINT8  Dbg_InFrValid = 0;
@@ -94,16 +106,37 @@ volatile UINT8  Dbg_OutFrValid = 0;
 
 static volatile UINT8 Audio_ItfAlt[ 2 ] = { 0, 0 };                      /* AS接口1(播放)/接口2(录音)当前备用设置 */
 
-/* 当前采样率(默认192K)，以及采样率 SET_CUR 的数据阶段待解析标志 */
-volatile UINT32 Audio_SampleFreq = USBD_AUDIO_FREQ_DEF;
-static volatile UINT8  Audio_FreqSetFlag = 0;
-/* 采样率变化/总线复位时置1，主循环重配I2S分频与DMA */
-volatile UINT8  Audio_I2S_ReinitFlag = 0;
+/* 播放/录音独立采样率与I2S主从配置(存Flash，可由HID接口修改) */
+volatile UINT32 Audio_OutFreq = USBD_AUDIO_FREQ_DEF;
+volatile UINT32 Audio_InFreq  = USBD_AUDIO_FREQ_DEF;
+volatile UINT8  Audio_OutReinitFlag = 0;
+volatile UINT8  Audio_InReinitFlag  = 0;
+volatile UINT8  Audio_InI2sSlave  = 0;
+volatile UINT8  Audio_OutMclkEnable = 0;
+volatile UINT8  Audio_InMclkEnable  = 0;
+volatile UINT8  Audio_UsbReenumReq = 0;
+
+static volatile UINT8 Audio_FreqSetFlag = 0;
+static volatile UINT8 Audio_FreqSetClock = 0;      /* 0无 1=Out时钟 2=In时钟 */
+static volatile UINT8 Audio_CfgApplyPending = 0;
+static volatile UINT8 Audio_CfgDescDirty = 0;
+static volatile UINT8 Hid_SetReportFlag = 0;
+static volatile UINT8 Hid_DataInEP0 = 0;          /* GET_REPORT数据已直接填入EP0_Databuf */
+
+/* 采样率索引表: 0=48K 1=96K 2=192K 3=384K */
+static const UINT32 Audio_FreqTable[ 4 ] = {
+    USBD_AUDIO_FREQ_48K, USBD_AUDIO_FREQ_96K, USBD_AUDIO_FREQ_192K, USBD_AUDIO_FREQ_HS
+};
 
 /* 每125us微帧音频包大小(字节): 采样率 * 2通道 * 4字节 / 8000 = 采样率 / 1000 */
-UINT16 Audio_Packet_Size( void )
+UINT16 Audio_Out_Packet_Size( void )
 {
-    return (UINT16)( Audio_SampleFreq / 1000U );
+    return (UINT16)( Audio_OutFreq / 1000U );
+}
+
+UINT16 Audio_In_Packet_Size( void )
+{
+    return (UINT16)( Audio_InFreq / 1000U );
 }
 
 /* 32bit样点半字序互换(高16位与低16位交换) */
@@ -123,6 +156,47 @@ static void Audio_Play_Push( const UINT8 *pSrc, UINT16 bytes )
     {
         return;
     }
+    /* 内容检测：全零包/与上一包完全相同的非静音包(定位主机高负载时内容级异常) */
+    {
+        UINT32 h = 0;
+        UINT32 nz = 0;
+        UINT32 words = (UINT32)n * 2U;
+        UINT32 k;
+        for( k = 0; k < words; k++ )
+        {
+            UINT32 w = src[ k ];
+            h = ( ( h << 5 ) | ( h >> 27 ) ) ^ w;
+            nz |= w;
+        }
+        if( nz == 0U )
+        {
+            Dbg_PktZero++;
+            EP3_PktDupRun = 0;
+            if( EP3_ZeroRun < 0xFFFFU ) EP3_ZeroRun++;
+        }
+        else
+        {
+            if( EP3_ZeroRun > 0U )
+            {
+                Dbg_ZeroRunCnt++;
+                Dbg_LastZeroRun = (UINT16)EP3_ZeroRun;
+                EP3_ZeroRun = 0;
+            }
+            if( EP3_LastPktValid && EP3_LastPktLen == bytes && EP3_LastPktHash == h )
+            {
+                Dbg_PktDup++;
+                EP3_PktDupRun++;
+                if( EP3_PktDupRun > Dbg_PktDupRunMax ) Dbg_PktDupRunMax = EP3_PktDupRun;
+            }
+            else
+            {
+                EP3_PktDupRun = 0;
+            }
+        }
+        EP3_LastPktHash = h;
+        EP3_LastPktLen = bytes;
+        EP3_LastPktValid = 1;
+    }
     wr = EP3_TxWrTotal;
     rd = EP3_TxRdTotal;
     avail = wr - rd;
@@ -137,7 +211,9 @@ static void Audio_Play_Push( const UINT8 *pSrc, UINT16 bytes )
         EP3_TxRing[ slot * 2 ]     = Sw16( src[ i * 2 ] );
         EP3_TxRing[ slot * 2 + 1 ] = Sw16( src[ i * 2 + 1 ] );
     }
+    __asm__ volatile( "" ::: "memory" );
     EP3_TxWrTotal = wr + n;
+    __asm__ volatile( "" ::: "memory" );
 }
 
 /* 16位小数线性插值(返回原始32bit样点域)：有符号32bit差值分解为高/低16位做乘法，
@@ -291,6 +367,11 @@ static void Audio_Play_ResetBuffers( void )
     EP3_Out_Cur   = 0;
     Dbg_InFrValid = 0;
     Dbg_OutFrValid = 0;
+    EP3_LastPktHash = 0;
+    EP3_LastPktLen  = 0;
+    EP3_LastPktValid = 0;
+    EP3_PktDupRun = 0;
+    EP3_ZeroRun = 0;
     USBHSD->UEP3_RX_DMA = (UINT32)(UINT8 *)EP3_Out_Temp;
 }
 
@@ -311,6 +392,21 @@ UINT8  MyCfgDescr_LS[ ] =
 
 
 
+/* HID 配置接口报告描述符：无Report ID，64字节 Feature Report(供应商自定义) */
+const UINT8 MyHidReportDesc[ ] =
+{
+    0x06, 0x00, 0xFF,       /* Usage Page (Vendor Defined 0xFF00) */
+    0x09, 0x01,             /* Usage (0x01) */
+    0xA1, 0x01,             /* Collection (Application) */
+    0x09, 0x01,             /*   Usage (0x01) */
+    0x15, 0x00,             /*   Logical Minimum (0) */
+    0x26, 0xFF, 0x00,       /*   Logical Maximum (255) */
+    0x75, 0x08,             /*   Report Size (8) */
+    0x95, 0x40,             /*   Report Count (64) */
+    0xB1, 0x02,             /*   Feature (Data,Var,Abs) */
+    0xC0                    /* End Collection */
+};
+
 const UINT8  MyCfgDescr_HS[ ] =
 {
 #if 1
@@ -318,8 +414,8 @@ const UINT8  MyCfgDescr_HS[ ] =
           //配置描述符
           0x09,                                 /* bLength */
           USB_DESC_TYPE_CONFIGURATION,    /* bDescriptorType */
-          LOBYTE(0x120),HIBYTE(0x120),          /* wTotalLength 有改动时，注意修改*/
-          0x03,                                 /* bNumInterfaces 有改动时，注意修改*/
+          LOBYTE(0x141),HIBYTE(0x141),          /* wTotalLength(模板最大值,运行时动态重建) */
+          0x04,                                 /* bNumInterfaces: Audio3 + HID1 */
           0x01,                                 /* bConfigurationValue */
           0x00,                                 /* iConfiguration */
           0xC0,                                 /* bmAttributes BUS Powered*/
@@ -358,18 +454,29 @@ const UINT8  MyCfgDescr_HS[ ] =
           0x00,                                 /* bcdADC */
           0x02,                                 /* 2.00 */
           0x01,                                 /* bCategory */
-          (47+47+AUDIO_20_CLK_SOURCE_DESC_SIZE+AUDIO_INTERFACE_DESC_SIZE),  /* wTotalLength */
+          (47+47+AUDIO_20_CLK_SOURCE_DESC_SIZE+AUDIO_20_CLK_SOURCE_DESC_SIZE+AUDIO_INTERFACE_DESC_SIZE),  /* wTotalLength */
           0x00,
           0x00,                                 /* bmControls */
           /* 09 byte*/
 #endif
 
 #if 1
-          /* USB Speaker Clock Source Descriptor */
+          /* 播放时钟源 Clock Source Descriptor */
           AUDIO_20_CLK_SOURCE_DESC_SIZE,        /* bLength */
           AUDIO_INTERFACE_DESCRIPTOR_TYPE,      /* bDescriptorType */
           AUDIO_CONTROL_CLOCK_SOURCE,           /* bDescriptorSubtype */
-          AUDIO_CLOCK_ID,                       /* bClockID */
+          AUDIO_OUT_CLOCK_ID,                   /* bClockID: 播放独立时钟 */
+          0x03,                                 /* bmAttributes */
+          0x07,                                 /* bmControls TODO */
+          0x00,                                 /* bAssocTerminal */
+          0x00,                                 /* iClockSource */
+          /* 08 byte*/
+
+          /* 录音时钟源 Clock Source Descriptor */
+          AUDIO_20_CLK_SOURCE_DESC_SIZE,        /* bLength */
+          AUDIO_INTERFACE_DESCRIPTOR_TYPE,      /* bDescriptorType */
+          AUDIO_CONTROL_CLOCK_SOURCE,           /* bDescriptorSubtype */
+          AUDIO_IN_CLOCK_ID,                    /* bClockID: 录音独立时钟 */
           0x03,                                 /* bmAttributes */
           0x07,                                 /* bmControls TODO */
           0x00,                                 /* bAssocTerminal */
@@ -386,7 +493,7 @@ const UINT8  MyCfgDescr_HS[ ] =
           0x01,                                 /* wTerminalType AUDIO_TERMINAL_USB_STREAMING   0x0101 */
           0x01,
           0x00,                                 /* bAssocTerminal */
-          AUDIO_CLOCK_ID,                       /* bCSourceID*/
+          AUDIO_OUT_CLOCK_ID,                   /* bCSourceID: 播放时钟 */
           0x02,                                 /* bNrChannels */
           0x03,                                 /* wChannelConfig 0x00000003  Stereo */
           0x00,
@@ -429,7 +536,7 @@ const UINT8  MyCfgDescr_HS[ ] =
           0x03,
           0x00,                                 /* bAssocTerminal */
           AUDIO_HEADSET_FEATURE_UNIT_ID,        /* bSourceID */
-          AUDIO_CLOCK_ID,                       /* bCSourceID */
+          AUDIO_OUT_CLOCK_ID,                   /* bCSourceID: 播放时钟 */
           0x00,                                 /* bmControls */
           0x00,
           0x00,                                 /* iTerminal */
@@ -445,7 +552,7 @@ const UINT8  MyCfgDescr_HS[ ] =
           0x01,                                 /* wTerminalType AUDIO_TERMINAL_USB_STREAMING */
           0x02,                                 /*0201-mic*/
           0x00,                                 /* bAssocTerminal */
-          AUDIO_CLOCK_ID,                       /* bCSourceID*/
+          AUDIO_IN_CLOCK_ID,                    /* bCSourceID: 录音时钟 */
           0x02,                                 /* bNrChannels */
           0x03,                                 /* wChannelConfig 0x00000003  Stereo */
           0x00,
@@ -488,7 +595,7 @@ const UINT8  MyCfgDescr_HS[ ] =
           0x01,
           0x00,                                 /* bAssocTerminal */
           AUDIO_MICPHONE_FEATURE_UNIT_ID,       /* bSourceID */
-          AUDIO_CLOCK_ID,                       /* bCSourceID */
+          AUDIO_IN_CLOCK_ID,                    /* bCSourceID: 录音时钟 */
           0x00,                                 /* bmControls */
           0x00,
           0x00,                                 /* iTerminal */
@@ -663,13 +770,292 @@ const UINT8  MyCfgDescr_HS[ ] =
           0x00,                                 /* bmControls */
           0x00,                                 /* bLockDelayUnits */
           0x00,                                 /* wLockDelay */
-          0x00
+          0x00,                                 /* 末尾字节 */
           /* 08 byte*/
 #endif
+
+          /* HID 配置接口 (接口3): 用于电脑端写入配置 */
+          0x09,                                 /* bLength */
+          USB_INTERFACE_DESCRIPTOR_TYPE,        /* bDescriptorType */
+          0x03,                                 /* bInterfaceNumber */
+          0x00,                                 /* bAlternateSetting */
+          0x01,                                 /* bNumEndpoints */
+          0x03,                                 /* bInterfaceClass: HID */
+          0x00,                                 /* bInterfaceSubClass */
+          0x00,                                 /* bInterfaceProtocol */
+          0x00,                                 /* iInterface */
+
+          0x09,                                 /* bLength: HID Descriptor */
+          0x21,                                 /* bDescriptorType: HID */
+          0x11,0x01,                            /* bcdHID 1.11 */
+          0x00,                                 /* bCountryCode */
+          0x01,                                 /* bNumDescriptors */
+          0x22,                                 /* bDescriptorType: Report */
+          LOBYTE(0x15),HIBYTE(0x15),            /* wDescriptorLength = sizeof(MyHidReportDesc)=21 */
+
+          0x07,                                 /* bLength: Endpoint Descriptor */
+          USB_ENDPOINT_DESCRIPTOR_TYPE,         /* bDescriptorType */
+          0x81,                                 /* bEndpointAddress: EP1 IN */
+          0x03,                                 /* bmAttributes: Interrupt */
+          0x40,0x00,                            /* wMaxPacketSize = 64 */
+          0x0A,                                 /* bInterval = 10ms */
 
 #endif
 };
 
+
+/* ---------------- 运行时配置描述符 / Flash持久化配置 / HID Feature Report ---------------- */
+#define AUDIO_CFG_FLASH_ADDR   0x08047000U       /* CH32V307 288K Flash 最后一页(4KB) */
+
+static Audio_Cfg_t Audio_Cfg;
+static UINT8 ActiveCfgDescr[ sizeof(MyCfgDescr_HS) ];
+static UINT16 ActiveCfgDescrLen = 0;
+
+static UINT32 Audio_Cfg_Checksum( const UINT8 *p, UINT16 len )
+{
+    UINT32 sum = 0;
+    UINT16 i;
+    for( i = 0; i < len; i++ )
+    {
+        sum += (UINT32)p[ i ] * (UINT32)( i + 1U );
+    }
+    return sum;
+}
+
+static UINT8 Audio_Freq_ToIndex( UINT32 freq )
+{
+    UINT8 i;
+    for( i = 0; i < 4U; i++ )
+    {
+        if( Audio_FreqTable[ i ] == freq ) return i;
+    }
+    return 0xFFU;
+}
+
+static void Audio_Cfg_SetDefaults( void )
+{
+    memset( &Audio_Cfg, 0, sizeof( Audio_Cfg ) );
+    Audio_Cfg.magic   = AUDIO_CFG_MAGIC;
+    Audio_Cfg.version = AUDIO_CFG_VERSION;
+    Audio_Cfg.flags   = 0;
+    Audio_Cfg.out_min = 0;
+    Audio_Cfg.out_max = 3;
+    Audio_Cfg.in_min  = 0;
+    Audio_Cfg.in_max  = 3;
+    Audio_Cfg.out_def = 2;                       /* 默认192K */
+    Audio_Cfg.in_def  = 2;
+    Audio_Cfg.checksum = Audio_Cfg_Checksum( (const UINT8 *)&Audio_Cfg, 16 );
+}
+
+static UINT8 Audio_Cfg_IsValid( const Audio_Cfg_t *c )
+{
+    if( c->magic != AUDIO_CFG_MAGIC || c->version != AUDIO_CFG_VERSION ) return 0;
+    if( c->checksum != Audio_Cfg_Checksum( (const UINT8 *)c, 16 ) ) return 0;
+    if( c->flags & ~( AUDIO_CFG_FLAG_IN_SLAVE | AUDIO_CFG_FLAG_IN_SINGLE |
+                      AUDIO_CFG_FLAG_OUT_MCLK | AUDIO_CFG_FLAG_IN_MCLK ) ) return 0;
+    if( c->out_min > 3 || c->out_max > 3 || c->in_min > 3 || c->in_max > 3 ) return 0;
+    if( c->out_min > c->out_max || c->in_min > c->in_max ) return 0;
+    if( c->out_def < c->out_min || c->out_def > c->out_max ) return 0;
+    if( c->in_def < c->in_min || c->in_def > c->in_max ) return 0;
+    /* 单频率锁定: 输入只允许一个采样率(min=max=def) */
+    if( ( c->flags & AUDIO_CFG_FLAG_IN_SINGLE ) &&
+        ( c->in_min != c->in_max || c->in_def != c->in_min ) ) return 0;
+    /* ADC外部时钟输入(从)模式要求同步开启单频率锁定 */
+    if( ( c->flags & AUDIO_CFG_FLAG_IN_SLAVE ) && !( c->flags & AUDIO_CFG_FLAG_IN_SINGLE ) ) return 0;
+    /* ADC从机模式(外部时钟输入)时CH32不能再向外部输出MCLK */
+    if( ( c->flags & AUDIO_CFG_FLAG_IN_SLAVE ) && ( c->flags & AUDIO_CFG_FLAG_IN_MCLK ) ) return 0;
+    return 1;
+}
+
+/* 根据配置重建运行时配置描述符：按输入/输出各自范围过滤 Type I 采样率列表 */
+static void Audio_Cfg_BuildDescriptor( void )
+{
+    const UINT8 *src = MyCfgDescr_HS;
+    UINT16 src_len = sizeof( MyCfgDescr_HS );
+    UINT16 si = 0, di = 0;
+    UINT8 cur_itf = 0;
+
+    while( si + 1U < src_len )
+    {
+        UINT8 dlen = src[ si ];
+        UINT8 dtype = src[ si + 1U ];
+        if( dlen == 0 ) break;
+
+        if( dtype == USB_INTERFACE_DESCRIPTOR_TYPE && dlen >= 9U )
+        {
+            cur_itf = src[ si + 2U ];
+        }
+
+        if( ( cur_itf == 0x01U || cur_itf == 0x02U ) &&
+            dtype == AUDIO_INTERFACE_DESCRIPTOR_TYPE && dlen >= 7U &&
+            src[ si + 2U ] == AUDIO_STREAMING_FORMAT_TYPE && src[ si + 3U ] == AUDIO_FORMAT_TYPE_I )
+        {
+            UINT8 min_i, max_i, n, k;
+            if( cur_itf == 0x01U )
+            {
+                min_i = Audio_Cfg.out_min;
+                max_i = Audio_Cfg.out_max;
+            }
+            else
+            {
+                min_i = Audio_Cfg.in_min;
+                max_i = Audio_Cfg.in_max;
+            }
+            if( min_i > max_i ) { min_i = 0; max_i = 3; }
+            n = (UINT8)( max_i - min_i + 1U );
+            if( di + 7U + 4U * n <= sizeof( ActiveCfgDescr ) )
+            {
+                ActiveCfgDescr[ di++ ] = (UINT8)( 7U + 4U * n );
+                ActiveCfgDescr[ di++ ] = src[ si + 1U ];
+                ActiveCfgDescr[ di++ ] = src[ si + 2U ];
+                ActiveCfgDescr[ di++ ] = src[ si + 3U ];
+                ActiveCfgDescr[ di++ ] = src[ si + 4U ];
+                ActiveCfgDescr[ di++ ] = src[ si + 5U ];
+                ActiveCfgDescr[ di++ ] = n;
+                for( k = 0; k < n; k++ )
+                {
+                    UINT32 f = Audio_FreqTable[ min_i + k ];
+                    ActiveCfgDescr[ di++ ] = (UINT8)f;
+                    ActiveCfgDescr[ di++ ] = (UINT8)( f >> 8 );
+                    ActiveCfgDescr[ di++ ] = (UINT8)( f >> 16 );
+                    ActiveCfgDescr[ di++ ] = (UINT8)( f >> 24 );
+                }
+            }
+        }
+        else
+        {
+            UINT8 k;
+            if( di + dlen <= sizeof( ActiveCfgDescr ) )
+            {
+                for( k = 0; k < dlen; k++ )
+                {
+                    ActiveCfgDescr[ di++ ] = src[ si + k ];
+                }
+            }
+        }
+        si += dlen;
+    }
+    ActiveCfgDescr[ 2 ] = (UINT8)di;
+    ActiveCfgDescr[ 3 ] = (UINT8)( di >> 8 );
+    ActiveCfgDescrLen = di;
+}
+
+void Audio_Cfg_Init( void )
+{
+    Audio_Cfg_t tmp;
+    memcpy( &tmp, (const void *)AUDIO_CFG_FLASH_ADDR, sizeof( tmp ) );
+    if( Audio_Cfg_IsValid( &tmp ) )
+    {
+        Audio_Cfg = tmp;
+    }
+    else
+    {
+        Audio_Cfg_SetDefaults();
+    }
+    Audio_InI2sSlave  = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_IN_SLAVE ) ? 1U : 0U;
+    Audio_OutMclkEnable = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_OUT_MCLK ) ? 1U : 0U;
+    Audio_InMclkEnable  = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_IN_MCLK ) ? 1U : 0U;
+    Audio_OutFreq = Audio_FreqTable[ Audio_Cfg.out_def ];
+    Audio_InFreq  = Audio_FreqTable[ Audio_Cfg.in_def ];
+    Audio_Cfg_BuildDescriptor();
+}
+
+static void Audio_Cfg_SaveFlash( void )
+{
+    UINT8 *p = (UINT8 *)&Audio_Cfg;
+    UINT16 i;
+    __disable_irq();
+    FLASH_Unlock();
+    FLASH_ErasePage( AUDIO_CFG_FLASH_ADDR );
+    for( i = 0; i < sizeof( Audio_Cfg_t ); i += 2U )
+    {
+        UINT16 hw = (UINT16)p[ i ] | (UINT16)( (UINT16)p[ i + 1U ] << 8 );
+        FLASH_ProgramHalfWord( AUDIO_CFG_FLASH_ADDR + i, hw );
+    }
+    FLASH_Lock();
+    __enable_irq();
+}
+
+void Audio_Cfg_ProcessPending( void )
+{
+    UINT8 out_idx, in_idx;
+    if( Audio_CfgApplyPending == 0U ) return;
+    Audio_CfgApplyPending = 0U;
+
+    Audio_InI2sSlave  = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_IN_SLAVE ) ? 1U : 0U;
+    Audio_OutMclkEnable = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_OUT_MCLK ) ? 1U : 0U;
+    Audio_InMclkEnable  = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_IN_MCLK ) ? 1U : 0U;
+
+    out_idx = Audio_Freq_ToIndex( Audio_OutFreq );
+    if( out_idx == 0xFFU || out_idx < Audio_Cfg.out_min || out_idx > Audio_Cfg.out_max )
+    {
+        Audio_OutFreq = Audio_FreqTable[ Audio_Cfg.out_def ];
+    }
+    in_idx = Audio_Freq_ToIndex( Audio_InFreq );
+    if( in_idx == 0xFFU || in_idx < Audio_Cfg.in_min || in_idx > Audio_Cfg.in_max )
+    {
+        Audio_InFreq = Audio_FreqTable[ Audio_Cfg.in_def ];
+    }
+
+    Audio_Cfg_BuildDescriptor();
+    Audio_Cfg.checksum = Audio_Cfg_Checksum( (const UINT8 *)&Audio_Cfg, 16 );
+    Audio_Cfg_SaveFlash();
+
+    Audio_OutReinitFlag = 1U;
+    Audio_InReinitFlag  = 1U;
+    if( Audio_CfgDescDirty )
+    {
+        Audio_CfgDescDirty = 0U;
+        Audio_UsbReenumReq = 1U;
+    }
+}
+
+void Audio_Cfg_GetReport( UINT8 *buf64 )
+{
+    UINT32 sum;
+    memset( buf64, 0, AUDIO_CFG_REPORT_SIZE );
+    memcpy( buf64, &Audio_Cfg, 16 );
+    buf64[ 16 ] = (UINT8)( Audio_OutFreq );
+    buf64[ 17 ] = (UINT8)( Audio_OutFreq >> 8 );
+    buf64[ 18 ] = (UINT8)( Audio_OutFreq >> 16 );
+    buf64[ 19 ] = (UINT8)( Audio_OutFreq >> 24 );
+    buf64[ 20 ] = (UINT8)( Audio_InFreq );
+    buf64[ 21 ] = (UINT8)( Audio_InFreq >> 8 );
+    buf64[ 22 ] = (UINT8)( Audio_InFreq >> 16 );
+    buf64[ 23 ] = (UINT8)( Audio_InFreq >> 24 );
+    sum = Audio_Cfg_Checksum( buf64, 60 );
+    buf64[ 60 ] = (UINT8)sum;
+    buf64[ 61 ] = (UINT8)( sum >> 8 );
+    buf64[ 62 ] = (UINT8)( sum >> 16 );
+    buf64[ 63 ] = (UINT8)( sum >> 24 );
+}
+
+UINT8 Audio_Cfg_SetReport( const UINT8 *buf64 )
+{
+    Audio_Cfg_t tmp;
+    UINT32 sum, got;
+
+    sum = Audio_Cfg_Checksum( buf64, 60 );
+    got = (UINT32)buf64[ 60 ] | ( (UINT32)buf64[ 61 ] << 8 ) |
+          ( (UINT32)buf64[ 62 ] << 16 ) | ( (UINT32)buf64[ 63 ] << 24 );
+    if( sum != got ) return 0;
+
+    memcpy( &tmp, buf64, 16 );
+    tmp.checksum = Audio_Cfg_Checksum( (const UINT8 *)&tmp, 16 );
+    if( !Audio_Cfg_IsValid( &tmp ) ) return 0;
+
+    Audio_CfgDescDirty = ( tmp.out_min != Audio_Cfg.out_min || tmp.out_max != Audio_Cfg.out_max ||
+                           tmp.in_min != Audio_Cfg.in_min || tmp.in_max != Audio_Cfg.in_max ) ? 1U : 0U;
+    Audio_Cfg = tmp;
+    Audio_CfgApplyPending = 1U;
+    return 1;
+}
+
+const UINT8 *Audio_Cfg_GetCfgDesc( UINT16 *pLen )
+{
+    *pLen = ActiveCfgDescrLen;
+    return ActiveCfgDescr;
+}
 
 /* USB配置描述符(全速) */
 
@@ -1039,10 +1425,11 @@ void USBHS_RCC_Init( void )
 void USBHS_Device_Endp_Init ( void )
 {
 
-    /* 使能端点0、端点2(播放反馈IN)、端点3发送(麦克风IN)和接收(播放OUT) */
-    USBHSD->ENDP_CONFIG = USBHS_EP0_T_EN | USBHS_EP0_R_EN | USBHS_EP2_T_EN | USBHS_EP3_T_EN | USBHS_EP3_R_EN;
+    /* 使能端点0、端点1 IN(HID配置接口)、端点2(播放反馈IN)、端点3发送(麦克风IN)和接收(播放OUT) */
+    USBHSD->ENDP_CONFIG = USBHS_EP0_T_EN | USBHS_EP0_R_EN | USBHS_EP1_T_EN |
+                          USBHS_EP2_T_EN | USBHS_EP3_T_EN | USBHS_EP3_R_EN;
 
-    /* 端点非同步端点；EP2为反馈同步(ISO)端点，EP3为同步(ISO)收发端点 */
+    /* 端点非同步端点；EP1为中断端点，EP2为反馈同步(ISO)端点，EP3为同步(ISO)收发端点 */
     USBHSD->ENDP_TYPE = USBHS_EP2_T_TYP | USBHS_EP3_T_TYP | USBHS_EP3_R_TYP;
 
     /* 端点缓冲区模式，非双缓冲区，ISO传输BUF模式需要指定0  */
@@ -1050,6 +1437,7 @@ void USBHS_Device_Endp_Init ( void )
 
     /* 端点最大长度包配置 */
     USBHSD->UEP0_MAX_LEN = 64;
+    USBHSD->UEP1_MAX_LEN = 64;                                  /* HID中断IN端点 */
     USBHSD->UEP2_MAX_LEN = 4;                                   /* 反馈端点: 4字节16.16 */
 
     USBHSD->UEP3_MAX_LEN = DEF_USBD_SYC_PACK_SIZE;
@@ -1057,6 +1445,7 @@ void USBHS_Device_Endp_Init ( void )
 
     /* 端点DMA地址配置 */
     USBHSD->UEP0_DMA    = (UINT32)(UINT8 *)EP0_Databuf;
+    USBHSD->UEP1_TX_DMA = (UINT32)(UINT8 *)EP0_Databuf;         /* HID不使用IN数据(保持NAK) */
 
     /* 端点2 IN: 播放反馈值(4字节)；端点3 IN: 静音包；端点3 OUT: 写入播放环形缓冲 */
     USBHSD->UEP2_TX_DMA = (UINT32)(UINT8 *)EP2_Fb_Databuf;
@@ -1070,25 +1459,35 @@ void USBHS_Device_Endp_Init ( void )
     USBHSD->UEP0_TX_CTRL = USBHS_EP_T_RES_NAK;
     USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK;
 
+    /* HID中断IN未使用 */
+    USBHSD->UEP1_TX_LEN  = 0;
+    USBHSD->UEP1_TX_CTRL = USBHS_EP_T_RES_NAK;
+
     /* 反馈端点未开流前NAK */
     USBHSD->UEP2_TX_LEN  = 0;
     USBHSD->UEP2_TX_CTRL = USBHS_EP_T_RES_NAK;
 
-    /* 复位后回到默认采样率 */
-    Audio_SampleFreq = USBD_AUDIO_FREQ_DEF;
+    /* 复位后回到配置的默认采样率与I2S主从模式 */
+    Audio_OutFreq = Audio_FreqTable[ Audio_Cfg.out_def ];
+    Audio_InFreq  = Audio_FreqTable[ Audio_Cfg.in_def ];
+    Audio_InI2sSlave  = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_IN_SLAVE ) ? 1U : 0U;
+    Audio_OutMclkEnable = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_OUT_MCLK ) ? 1U : 0U;
+    Audio_InMclkEnable  = ( Audio_Cfg.flags & AUDIO_CFG_FLAG_IN_MCLK ) ? 1U : 0U;
     Audio_FreqSetFlag = 0;
+    Audio_FreqSetClock = 0;
+    Hid_SetReportFlag = 0;
     Audio_ItfAlt[ 0 ] = 0;
     Audio_ItfAlt[ 1 ] = 0;
 
-    /* 诊断实验：暂时关闭麦克风IN端点(NAK)，不让SOF中断参与，仅测试OUT播放 */
     USBHSD->UEP3_TX_LEN  = 0;
     USBHSD->UEP3_TX_CTRL = USBHS_EP_T_RES_NAK;
     USBHSD->UEP3_RX_CTRL = USBHS_EP_R_TOG_0;
 
     Audio_Play_ResetBuffers();
 
-    /* 通知主循环按默认采样率重新配置I2S */
-    Audio_I2S_ReinitFlag = 1;
+    /* 通知主循环按默认/当前配置重新配置I2S */
+    Audio_OutReinitFlag = 1;
+    Audio_InReinitFlag  = 1;
 }
 
 /*********************************************************************
@@ -1166,7 +1565,7 @@ static void Mic_LoadNextPacket( void )
     {
         Dbg_MicZero++;
         USBHSD->UEP3_TX_DMA = (UINT32)(UINT8 *)EP3_Tx_Zero;
-        USBHSD->UEP3_TX_LEN = Audio_Packet_Size();
+        USBHSD->UEP3_TX_LEN = Audio_In_Packet_Size();
     }
     USBHSD->UEP3_TX_CTRL = USBHS_EP_T_TOG_0;
 }
@@ -1177,7 +1576,7 @@ static void Mic_LoadNextPacket( void )
  * 增益约128 LSB/样点误差(时间常数约512微帧=64ms)，限幅±0.78% */
 static INT32 Feedback_Calc( void )
 {
-    UINT32 pkt_samples = (UINT32)Audio_Packet_Size() >> 3;
+    UINT32 pkt_samples = (UINT32)Audio_Out_Packet_Size() >> 3;
     INT32  nominal_q16 = (INT32)( pkt_samples << 16 );
     INT32  err_q8;
     INT32  delta_q16;
@@ -1295,31 +1694,41 @@ void USBHS_IRQHandler( void )
             }
             else if( rx_token == PID_OUT )
             {
-                /* 采样率 SET_CUR 的4字节OUT数据已接收，解析并切换当前采样率 */
+                /* 采样率 SET_CUR 的4字节OUT数据已接收，按目标时钟源解析并切换 */
                 if( Audio_FreqSetFlag )
                 {
                     UINT32 freq;
+                    UINT8  clk;
+                    UINT8  idx;
                     Audio_FreqSetFlag = 0;
+                    clk = Audio_FreqSetClock;
+                    Audio_FreqSetClock = 0;
                     freq = (UINT32)EP0_Databuf[ 0 ]
                          | ( (UINT32)EP0_Databuf[ 1 ] << 8 )
                          | ( (UINT32)EP0_Databuf[ 2 ] << 16 )
                          | ( (UINT32)EP0_Databuf[ 3 ] << 24 );
+                    idx = Audio_Freq_ToIndex( freq );
 
-                    if( freq != Audio_SampleFreq &&
-                        ( freq == USBD_AUDIO_FREQ_48K  || freq == USBD_AUDIO_FREQ_96K ||
-                          freq == USBD_AUDIO_FREQ_192K || freq == USBD_AUDIO_FREQ_HS ) )
+                    if( clk == 1U && idx != 0xFFU &&
+                        idx >= Audio_Cfg.out_min && idx <= Audio_Cfg.out_max &&
+                        freq != Audio_OutFreq )
                     {
-                        Audio_SampleFreq = freq;
-
-                        /* 采样率变化后复位播放环形缓冲，避免残留旧速率数据 */
+                        Audio_OutFreq = freq;
                         __disable_irq();
                         Audio_Play_ResetBuffers();
                         __enable_irq();
-
-                        /* 通知主循环重新配置I2S2/I2S3分频与DMA长度 */
-                        Audio_I2S_ReinitFlag = 1;
-
-                        /* 麦克风处于活动状态则重新装入一包，否则保持NAK */
+                        Audio_OutReinitFlag = 1U;
+                        if( Audio_ItfAlt[ 0 ] == 1 )
+                        {
+                            Feedback_LoadNext( );
+                        }
+                    }
+                    else if( clk == 2U && idx != 0xFFU &&
+                             idx >= Audio_Cfg.in_min && idx <= Audio_Cfg.in_max &&
+                             freq != Audio_InFreq )
+                    {
+                        Audio_InFreq = freq;
+                        Audio_InReinitFlag = 1U;
                         if( Audio_ItfAlt[ 1 ] == 1 )
                         {
                             Mic_LoadNextPacket( );
@@ -1329,13 +1738,12 @@ void USBHS_IRQHandler( void )
                             USBHSD->UEP3_TX_LEN  = 0;
                             USBHSD->UEP3_TX_CTRL = USBHS_EP_T_RES_NAK;
                         }
-
-                        /* 播放处于活动状态则按新采样率重装首包反馈值 */
-                        if( Audio_ItfAlt[ 0 ] == 1 )
-                        {
-                            Feedback_LoadNext( );
-                        }
                     }
+                }
+                else if( Hid_SetReportFlag )
+                {
+                    Hid_SetReportFlag = 0;
+                    Audio_Cfg_SetReport( (const UINT8 *)EP0_Databuf );
                 }
                 USBHSD->UEP0_TX_LEN  = 0;
                 USBHSD->UEP0_TX_CTRL = USBHS_EP_T_RES_ACK | USBHS_EP_T_TOG_1;
@@ -1453,6 +1861,9 @@ void USBHS_IRQHandler( void )
      len = 0x00;
      errflag = 0x00;
      Audio_FreqSetFlag = 0;
+     Audio_FreqSetClock = 0;
+     Hid_SetReportFlag = 0;
+     Hid_DataInEP0 = 0;
 
      /* 判断当前是标准请求还是其他请求 */
      if( ( pMySetupReqPak->bRequestType & USB_REQ_TYP_MASK ) != USB_REQ_TYP_STANDARD )
@@ -1476,48 +1887,113 @@ void USBHS_IRQHandler( void )
              UINT8  req    = pMySetupReqPak->bRequest;
              UINT8  is_get = ( pMySetupReqPak->bRequestType & USB_REQ_TYP_IN ) ? 1 : 0;
 
-             if( entity == AUDIO_CLOCK_ID )
+             if( ( pMySetupReqPak->wIndex & 0xFFU ) == 0x03U )
              {
-                 /* 时钟源(Clock Source): 采样率 / 时钟有效性 */
-                 if( cs == 0x01 ) /* SAM_FREQ */
+                 /* HID 配置接口(接口3)类请求 */
+                 UINT8 rtype = (UINT8)( pMySetupReqPak->wValue >> 8 );
+                 if( req == 0x09U && !is_get ) /* SET_REPORT */
                  {
-                     if( is_get && req == 0x01 ) /* GET_CUR */
+                     if( rtype == 0x03U && pMySetupReqPak->wLength > 0 &&
+                         pMySetupReqPak->wLength <= AUDIO_CFG_REPORT_SIZE )
+                     {
+                         Hid_SetReportFlag = 1;
+                         USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
+                         pDescr = EP0_Databuf;
+                         len = 0;
+                     }
+                     else
+                     {
+                         errflag = 0xFF;
+                     }
+                 }
+                 else if( req == 0x01U && is_get ) /* GET_REPORT */
+                 {
+                     if( rtype == 0x03U )
+                     {
+                         Audio_Cfg_GetReport( EP0_Databuf );
+                         Hid_DataInEP0 = 1;
+                         pDescr = EP0_Databuf;
+                         len = AUDIO_CFG_REPORT_SIZE;
+                     }
+                     else
+                     {
+                         errflag = 0xFF;
+                     }
+                 }
+                 else if( req == 0x0AU && !is_get ) /* SET_IDLE */
+                 {
+                     pDescr = EP0_Databuf;
+                     len = 0;
+                 }
+                 else if( req == 0x02U && is_get ) /* GET_IDLE */
+                 {
+                     static UINT8 hid_idle = 0;
+                     pDescr = &hid_idle;
+                     len = 1;
+                 }
+                 else if( req == 0x03U && is_get ) /* GET_PROTOCOL */
+                 {
+                     static UINT8 hid_proto = 0;
+                     pDescr = &hid_proto;
+                     len = 1;
+                 }
+                 else if( req == 0x0BU && !is_get ) /* SET_PROTOCOL */
+                 {
+                     pDescr = EP0_Databuf;
+                     len = 0;
+                 }
+                 else
+                 {
+                     errflag = 0xFF;
+                 }
+             }
+             else if( entity == AUDIO_OUT_CLOCK_ID || entity == AUDIO_IN_CLOCK_ID )
+             {
+                 /* 两个独立时钟源：各自采样率/允许范围 48K~384K */
+                 UINT8 is_out = ( entity == AUDIO_OUT_CLOCK_ID ) ? 1U : 0U;
+                 UINT32 cur_freq = is_out ? Audio_OutFreq : Audio_InFreq;
+                 UINT8 min_i = is_out ? Audio_Cfg.out_min : Audio_Cfg.in_min;
+                 UINT8 max_i = is_out ? Audio_Cfg.out_max : Audio_Cfg.in_max;
+
+                 if( cs == 0x01U ) /* SAM_FREQ */
+                 {
+                     if( is_get && req == 0x01U ) /* GET_CUR */
                      {
                          static UINT8 freq_cur[ 4 ];
-                         freq_cur[ 0 ] = (UINT8)( Audio_SampleFreq );
-                         freq_cur[ 1 ] = (UINT8)( Audio_SampleFreq >> 8 );
-                         freq_cur[ 2 ] = (UINT8)( Audio_SampleFreq >> 16 );
-                         freq_cur[ 3 ] = (UINT8)( Audio_SampleFreq >> 24 );
+                         freq_cur[ 0 ] = (UINT8)( cur_freq );
+                         freq_cur[ 1 ] = (UINT8)( cur_freq >> 8 );
+                         freq_cur[ 2 ] = (UINT8)( cur_freq >> 16 );
+                         freq_cur[ 3 ] = (UINT8)( cur_freq >> 24 );
                          pDescr = freq_cur;
                          len = sizeof( freq_cur );
                      }
-                     else if( is_get && req == 0x02 ) /* GET_RANGE: 48K/96K/192K/384K 四个离散采样率 */
+                     else if( is_get && req == 0x02U ) /* GET_RANGE: 按配置范围返回 */
                      {
-                         static UINT8 freq_range[ ] =
+                         static UINT8 freq_range[ 2U + 12U * 4U ];
+                         UINT8 n, k;
+                         if( min_i > max_i ) { min_i = 0; max_i = 3; }
+                         n = (UINT8)( max_i - min_i + 1U );
+                         freq_range[ 0 ] = n;
+                         freq_range[ 1 ] = 0;
+                         for( k = 0; k < n; k++ )
                          {
-                             SAMPLE_FREQ_NUM( 4 ),                        /* wNumSubRanges */
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_48K ),       /* 48000 */
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_48K ),
-                             SAMPLE_FREQ_4B( 0x00 ),
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_96K ),       /* 96000 */
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_96K ),
-                             SAMPLE_FREQ_4B( 0x00 ),
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_192K ),      /* 192000 */
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_192K ),
-                             SAMPLE_FREQ_4B( 0x00 ),
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_HS ),        /* 384000 */
-                             SAMPLE_FREQ_4B( USBD_AUDIO_FREQ_HS ),
-                             SAMPLE_FREQ_4B( 0x00 )
-                         };
+                             UINT32 f = Audio_FreqTable[ min_i + k ];
+                             UINT8 *q = &freq_range[ 2U + 12U * k ];
+                             q[ 0 ] = (UINT8)f; q[ 1 ] = (UINT8)( f >> 8 );
+                             q[ 2 ] = (UINT8)( f >> 16 ); q[ 3 ] = (UINT8)( f >> 24 );
+                             q[ 4 ] = q[ 0 ]; q[ 5 ] = q[ 1 ];
+                             q[ 6 ] = q[ 2 ]; q[ 7 ] = q[ 3 ];
+                             q[ 8 ] = 0; q[ 9 ] = 0; q[ 10 ] = 0; q[ 11 ] = 0;
+                         }
                          pDescr = freq_range;
-                         len = sizeof( freq_range );
+                         len = (UINT16)( 2U + 12U * n );
                      }
-                     else if( !is_get && req == 0x01 ) /* SET_CUR: 数据阶段解析采样率 */
+                     else if( !is_get && req == 0x01U ) /* SET_CUR: 数据阶段解析采样率 */
                      {
                          if( pMySetupReqPak->wLength >= 4 )
                          {
                              Audio_FreqSetFlag = 1;
-                             /* 控制写的数据阶段首包为DATA1，显式使能EP0接收 */
+                             Audio_FreqSetClock = is_out ? 1U : 2U;
                              USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
                          }
                          pDescr = EP0_Databuf;
@@ -1528,15 +2004,15 @@ void USBHS_IRQHandler( void )
                          errflag = 0xFF;
                      }
                  }
-                 else if( cs == 0x02 ) /* CLOCK_VALID */
+                 else if( cs == 0x02U ) /* CLOCK_VALID */
                  {
-                     if( is_get && req == 0x01 ) /* GET_CUR */
+                     if( is_get && req == 0x01U )
                      {
                          static UINT8 clk_valid[ 1 ] = { 0x01 };
                          pDescr = clk_valid;
                          len = sizeof( clk_valid );
                      }
-                     else if( !is_get && req == 0x01 )
+                     else if( !is_get && req == 0x01U )
                      {
                          USBHSD->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_1;
                          pDescr = EP0_Databuf;
@@ -1624,7 +2100,11 @@ void USBHS_IRQHandler( void )
                  USBHS_Dev_SetupReqLen = len;
              }
              len = ( USBHS_Dev_SetupReqLen >= DEF_USBD_UEP0_SIZE ) ? DEF_USBD_UEP0_SIZE : USBHS_Dev_SetupReqLen;
-             memcpy( EP0_Databuf, pDescr, len );
+             if( Hid_DataInEP0 == 0U )
+             {
+                 memcpy( EP0_Databuf, pDescr, len );
+             }
+             Hid_DataInEP0 = 0;
              pDescr += len;
          }
      }
@@ -1646,8 +2126,7 @@ void USBHS_IRQHandler( void )
                      case USB_DESCR_TYP_CONFIG:
                          /* 获取配置描述符 */
 #if DEF_USBD_SPEED == DEF_USBD_SPEED_HIGH
-                         pDescr = MyCfgDescr_HS;
-                         len = sizeof( MyCfgDescr_HS );
+                         pDescr = Audio_Cfg_GetCfgDesc( &len );
 #elif DEF_USBD_SPEED == DEF_USBD_SPEED_FULL
                          pDescr = MyCfgDescr_FS;
                          len = sizeof( MyCfgDescr_FS );
@@ -1692,7 +2171,9 @@ void USBHS_IRQHandler( void )
                          break;
 
                      case USB_DESCR_TYP_REPORT:
-                         /* USB设备报告描述符 */
+                         /* HID报告描述符 */
+                         pDescr = MyHidReportDesc;
+                         len = sizeof( MyHidReportDesc );
                          break;
 
                      case USB_DESCR_TYP_QUALIF:
